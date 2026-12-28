@@ -139,3 +139,25 @@ async fn a_platform_address_without_https_stops_the_application_booting() {
 
     assert!(error.contains("https"), "{error}");
 }
+
+#[laravel::test]
+async fn a_public_http_platform_needs_its_address_named() {
+    let named = |address: &'static str| async move {
+        let platform = platform();
+        configure(&platform)
+            .with_env("SSO_SAS_URL", "http://203.0.113.7:30005")
+            .with_env("SSO_SAS_PLAIN_HTTP", address)
+            .create()
+            .boot()
+            .await
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+
+    assert!(
+        named("http://203.0.113.8:30005")
+            .await
+            .is_err_and(|error| error.contains("https"))
+    );
+    assert_eq!(named("http://203.0.113.7:30005").await, Ok(()));
+}

@@ -27,6 +27,11 @@ pub struct SsoConfig {
     /// `http://192.168.1.20:8000`), so that other devices on it can sign in. Never for production.
     #[env("SSO_SAS_ALLOW_LAN_HTTP", default = false)]
     pub allow_lan_http: bool,
+    /// Development only: the one public address that may be `http`, written exactly as `SSO_SAS_URL`, for a
+    /// platform without a certificate yet. Passwords, the client secret and tokens then cross the internet
+    /// readable to anyone on the way. Never for production.
+    #[env("SSO_SAS_PLAIN_HTTP")]
+    pub plain_http: Option<String>,
     /// The second client, which candidates sign in through, on the same platform. Only for an
     /// application that registers the package `with_candidates`: until both are set, its door is shut.
     #[env("SSO_CANDIDATE_CLIENT_ID")]
@@ -91,6 +96,7 @@ impl fmt::Debug for SsoConfig {
             .field("client_secret", &"[redacted]")
             .field("check_seconds", &self.check_seconds)
             .field("allow_lan_http", &self.allow_lan_http)
+            .field("plain_http", &self.plain_http)
             .field("candidate_client_id", &self.candidate_client_id)
             .field("candidate_client_secret", &"[redacted]")
             .finish_non_exhaustive()

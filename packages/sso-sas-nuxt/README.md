@@ -53,6 +53,7 @@ SSO_SAS_SECRET=<teks acak, minimal 32 karakter: openssl rand -base64 32>
 | `SSO_SAS_HOME` | `/` | Tujuan setelah masuk bila tidak ada halaman yang ditunggu |
 | `SSO_SAS_LOGOUT_REDIRECT` | `/` | Tujuan setelah keluar. Daftarkan juga di platform, dan jangan lindungi halamannya |
 | `SSO_SAS_ALLOW_LAN_HTTP` | `false` | Hanya untuk pengembangan: mengizinkan `SSO_SAS_URL` berupa `http` ke alamat jaringan pribadi (`10.x.x.x`, `172.16.x.x`–`172.31.x.x`, `192.168.x.x`), misalnya `http://192.168.1.20:8000`, agar perangkat lain di jaringan bisa masuk. Hanya angka IP yang dikenali, bukan nama. Jangan dipakai di produksi |
+| `SSO_SAS_PLAIN_HTTP` | kosong | Hanya untuk pengembangan: satu alamat publik yang boleh memakai `http`, sama persis dengan `SSO_SAS_URL`, selama platform belum punya HTTPS. Sandi, secret client, dan token lalu lewat internet tanpa enkripsi. Alamat lain tetap ditolak. Jangan dipakai di produksi |
 
 Dibaca saat server berjalan. `runtimeConfig.ssoSas` atau `NUXT_SSO_SAS_*` boleh menimpanya. Server berhenti saat mulai bila ada pengaturan wajib yang hilang.
 

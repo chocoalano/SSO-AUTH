@@ -26,6 +26,7 @@ const SETTINGS = {
     home: '',
     logoutRedirect: '',
     allowLanHttp: '',
+    plainHttp: '',
 };
 
 const ROUTES = [

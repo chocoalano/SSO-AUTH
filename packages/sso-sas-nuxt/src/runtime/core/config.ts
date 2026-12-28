@@ -11,6 +11,8 @@ export interface SsoConfig {
     logoutRedirect: string;
     /** Development only: the platform's address may be plain `http` on a private network. */
     allowLanHttp: boolean;
+    /** Development only: the one public address that may be plain `http`, the same as `url`. */
+    plainHttp: string | null;
 }
 
 const NAMES: Record<keyof SsoConfig, string> = {
@@ -25,6 +27,7 @@ const NAMES: Record<keyof SsoConfig, string> = {
     home: 'SSO_SAS_HOME',
     logoutRedirect: 'SSO_SAS_LOGOUT_REDIRECT',
     allowLanHttp: 'SSO_SAS_ALLOW_LAN_HTTP',
+    plainHttp: 'SSO_SAS_PLAIN_HTTP',
 };
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1'];
@@ -85,7 +88,10 @@ export function loadConfig(
     const allowLanHttp = flag === 'true' || flag === '1';
 
     const url = address(required('url'), NAMES.url);
-    if (!mayReach(url, allowLanHttp)) {
+    const plainHttp = trimmed(read('plainHttp')) || null;
+    // Compared as written, so that naming one address never opens another.
+    const isNamed = url.protocol === 'http:' && plainHttp === trimmed(required('url'));
+    if (!isNamed && !mayReach(url, allowLanHttp)) {
         throw new Error('sso-sas: SSO_SAS_URL must be an https address.');
     }
     const secret = required('secret');
@@ -112,6 +118,7 @@ export function loadConfig(
         home: read('home') || '/',
         logoutRedirect: read('logoutRedirect') || '/',
         allowLanHttp,
+        plainHttp,
     };
 }
 

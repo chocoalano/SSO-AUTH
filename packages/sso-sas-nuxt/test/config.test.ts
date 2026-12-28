@@ -24,6 +24,7 @@ describe('loadConfig', () => {
             home: '/',
             logoutRedirect: '/',
             allowLanHttp: false,
+            plainHttp: null,
         });
     });
 
@@ -78,6 +79,29 @@ describe('loadConfig', () => {
         it('does not change https or this machine', () => {
             expect(loadConfig({ ...env, SSO_SAS_ALLOW_LAN_HTTP: 'true' }).url).toBe('https://sso.test');
             expect(loadConfig({ ...env, SSO_SAS_URL: 'http://localhost:8000', SSO_SAS_ALLOW_LAN_HTTP: 'true' }).url).toBe('http://localhost:8000');
+        });
+    });
+
+    describe('one public address over plain http (development only)', () => {
+        const named = 'http://203.0.113.7:30005';
+
+        it('is accepted when SSO_SAS_PLAIN_HTTP names exactly that address, also from runtimeConfig', () => {
+            expect(loadConfig({ ...env, SSO_SAS_URL: named, SSO_SAS_PLAIN_HTTP: named }).url).toBe(named);
+            expect(loadConfig({ ...env, SSO_SAS_URL: `${named}/`, SSO_SAS_PLAIN_HTTP: named }).url).toBe(named);
+            expect(loadConfig({ ...env, SSO_SAS_URL: named }, { plainHttp: named }).url).toBe(named);
+        });
+
+        it('is refused when another value is named, or none', () => {
+            for (const other of [undefined, '', 'true', '1', 'http://203.0.113.8:30005', 'http://203.0.113.7']) {
+                expect(() => loadConfig({ ...env, SSO_SAS_URL: named, SSO_SAS_PLAIN_HTTP: other }), other).toThrow('https');
+            }
+        });
+
+        it('does not open any other address or scheme', () => {
+            for (const url of ['http://203.0.113.7:30006', 'http://203.0.113.70:30005', 'http://sso.test', 'http://203.0.113.7:30005@evil.test']) {
+                expect(() => loadConfig({ ...env, SSO_SAS_URL: url, SSO_SAS_PLAIN_HTTP: named }), url).toThrow('https');
+            }
+            expect(() => loadConfig({ ...env, SSO_SAS_URL: 'ftp://203.0.113.7', SSO_SAS_PLAIN_HTTP: 'ftp://203.0.113.7' })).toThrow('https');
         });
     });
 
