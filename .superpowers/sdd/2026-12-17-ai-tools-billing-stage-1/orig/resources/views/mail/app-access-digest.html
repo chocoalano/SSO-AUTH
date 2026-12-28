@@ -1,0 +1,11 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Akses diubah lewat {{ application }}</h1>
+    <p>Di <strong>{{ tenant }}</strong>, {{ application }} memberi akses {{ granted }} kali dan mencabut akses {{ revoked }} kali.</p>
+
+    {{ button("Lihat audit", url, "Setiap tindakan tercatat di sana") }}
+
+    <p>Bukan Anda atau tim Anda? Matikan izin {{ application }} di halaman Aplikasi, lalu hubungi administrator {{ app_name }}.</p>
+{% endblock %}

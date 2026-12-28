@@ -1,0 +1,1434 @@
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/module.ts packages/sso-sas-nuxt/src/module.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/module.ts	2026-12-17 11:45:37
++++ packages/sso-sas-nuxt/src/module.ts	2026-12-17 15:56:39
+@@ -10,6 +10,7 @@
+ } from '@nuxt/kit';
+ import { defu } from 'defu';
+ 
++export type { BillingMonths, Invoice, Quota, Subscription } from './runtime/core/billing';
+ export type { Identity, SsoAccount, SsoContext, Tenant } from './runtime/core/types';
+ 
+ /** The same settings as `SSO_SAS_*`, to override them with `runtimeConfig.ssoSas` or `NUXT_SSO_SAS_*`. */
+@@ -58,11 +59,14 @@
+         addRouteMiddleware({ name: 'sso', path: resolve('./runtime/app/middleware/sso') });
+         addPlugin(resolve('./runtime/app/plugins/sso'));
+         addServerPlugin(resolve('./runtime/server/plugins/boot'));
++        const utilities = {
++            sso: ['defineSsoAccount', 'requireSso', 'getSso', 'getSsoAccessToken'],
++            billing: ['useSsoBilling', 'getSsoSubscription'],
++        };
+         addServerImports(
+-            ['defineSsoAccount', 'requireSso', 'getSso', 'getSsoAccessToken'].map((name) => ({
+-                name,
+-                from: resolve('./runtime/server/utils/sso'),
+-            })),
++            Object.entries(utilities).flatMap(([file, names]) =>
++                names.map((name) => ({ name, from: resolve(`./runtime/server/utils/${file}`) })),
++            ),
+         );
+     },
+ });
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/billing.ts packages/sso-sas-nuxt/src/runtime/core/billing.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/billing.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/src/runtime/core/billing.ts	2026-12-17 15:53:31
+@@ -0,0 +1,235 @@
++import { appLink } from './config';
++import type { Context } from './context';
++import { unreachable } from './platform';
++import { accessToken } from './standing';
++import { SsoError } from './types';
++
++export interface Quota {
++    /** How much may be used in this window. Counting what is used is your application's job. */
++    credits: number;
++    /** Seconds since the epoch. A new window starts from zero again. */
++    startsAt: number;
++    endsAt: number;
++}
++
++export interface Subscription {
++    status: 'free' | 'active' | 'grace' | 'lapsed';
++    /** Seconds since the epoch. */
++    endsAt: number | null;
++    graceEndsAt: number | null;
++    /** Rupiah. */
++    monthlyAmount: number | null;
++    quota: Quota | null;
++}
++
++export type BillingMonths = 1 | 3 | 6 | 12;
++
++export interface Invoice {
++    number: string;
++    status: 'pending' | 'paid' | 'failed' | 'expired' | 'refunded';
++    months: number;
++    /** Rupiah. */
++    amount: number;
++    /** Seconds since the epoch. */
++    createdAt: number;
++    paidAt: number | null;
++    lines: { app: string; monthlyAmount: number }[];
++}
++
++/**
++ * An organisation's billing for this application, as the platform keeps it. Where a session is asked
++ * for, the platform decides whether that person may pay the organisation's bills.
++ */
++export interface SsoBilling {
++    /** Asked with the client's own credentials: the caller decides who may see it. */
++    subscription(tenant: string): Promise<Subscription>;
++    /** The latest ones, newest first. */
++    invoices(sessionId: string | undefined, tenant: string): Promise<Invoice[]>;
++    /** An invoice to renew, also while the paid time still runs. An unpaid one like it is returned again. */
++    createInvoice(sessionId: string | undefined, tenant: string, months: BillingMonths): Promise<Invoice>;
++    /** The address of the payment page. `returnTo` is where it sends the person back, in your application. */
++    pay(sessionId: string | undefined, tenant: string, number: string, returnTo: string): Promise<string>;
++    /** Has the platform ask the payment provider. Coming back from the payment page proves nothing. */
++    check(sessionId: string | undefined, tenant: string, number: string): Promise<Invoice>;
++}
++
++const STATUSES: Subscription['status'][] = ['free', 'active', 'grace', 'lapsed'];
++const INVOICE_STATUSES: Invoice['status'][] = ['pending', 'paid', 'failed', 'expired', 'refunded'];
++/** Paying and checking wait on the payment provider behind the platform. */
++const PROVIDER_MS = 20_000;
++
++export function billingClient(
++    context: Context,
++    { fetch, timeoutMs }: { fetch: typeof globalThis.fetch; timeoutMs: number },
++): SsoBilling {
++    const { config, logger } = context;
++    /** `read` answers `null` for a body it cannot make sense of, which is never taken as anything. */
++    async function call<T>(
++        path: string,
++        read: (body: any) => T | null,
++        init: RequestInit = {},
++        wait = timeoutMs,
++    ): Promise<T> {
++        let status: number;
++        let body: any;
++        try {
++            const response = await fetch(`${config.url}/api/tenants/${path}`, {
++                ...init,
++                headers: {
++                    accept: 'application/json',
++                    authorization: `Basic ${Buffer.from(`${config.clientId}:${config.clientSecret}`).toString('base64')}`,
++                    ...(init.body ? { 'content-type': 'application/json' } : {}),
++                },
++                redirect: 'manual',
++                signal: AbortSignal.timeout(wait),
++            });
++            status = response.status;
++            body = await response.json().catch(() => null);
++        } catch {
++            throw unreachable();
++        }
++        if (status === 200 || status === 201) {
++            const value = read(body);
++            if (value !== null) {
++                return value;
++            }
++            throw unreachable();
++        }
++        if (body?.error === 'invalid_client') {
++            logger.warn(
++                'sso-sas: the platform refuses billing requests. Check SSO_SAS_CLIENT_ID and SSO_SAS_CLIENT_SECRET, ' +
++                    'and that the client has a billing page.',
++            );
++        }
++        throw refusal(status, body);
++    }
++
++    /** On behalf of the person signed in, whose token stays in here. */
++    async function asPerson<T>(
++        sessionId: string | undefined,
++        path: string,
++        read: (body: any) => T | null,
++        sent: Record<string, unknown> = {},
++        wait?: number,
++    ): Promise<T> {
++        const token = await accessToken(context, sessionId);
++        if (!token) {
++            throw new SsoError(401, 'Sign in first.');
++        }
++
++        return call(path, read, { method: 'POST', body: JSON.stringify({ actor_token: token, ...sent }) }, wait);
++    }
++
++    const slow = Math.max(timeoutMs, PROVIDER_MS);
++
++    return {
++        subscription: async (tenant) => call(`${idOf(tenant)}/subscription`, subscriptionIn),
++        invoices: async (sessionId, tenant) => asPerson(sessionId, `${idOf(tenant)}/invoices/list`, invoicesIn),
++        createInvoice: async (sessionId, tenant, months) =>
++            asPerson(sessionId, `${idOf(tenant)}/invoices`, invoiceIn, { months }),
++        pay: async (sessionId, tenant, number, returnTo) =>
++            asPerson(
++                sessionId,
++                `${idOf(tenant)}/invoices/${idOf(number)}/payment`,
++                addressIn,
++                { return_url: appLink(config, returnTo) },
++                slow,
++            ),
++        check: async (sessionId, tenant, number) =>
++            asPerson(sessionId, `${idOf(tenant)}/invoices/${idOf(number)}/status`, invoiceIn, {}, slow),
++    };
++}
++
++/** Only the platform's own refusals are passed on: a proxy in between answers 4xx too. */
++function refusal(status: number, body: any): SsoError {
++    const code: string | null = typeof body?.error === 'string' ? body.error : null;
++    const message = typeof body?.message === 'string' ? body.message : 'The platform refused the request.';
++
++    if (status === 401 && code === 'invalid_actor') {
++        return new SsoError(401, message, code);
++    }
++    if (status === 403 && code !== null) {
++        return new SsoError(403, message, code);
++    }
++    if (status === 404 && code === 'not_found') {
++        return new SsoError(404, message, code);
++    }
++    if (status === 422 && typeof body?.errors === 'object' && body.errors !== null) {
++        return new SsoError(422, message, null, body.errors);
++    }
++    if (status === 429) {
++        return new SsoError(429, message);
++    }
++
++    return unreachable();
++}
++
++/** It goes into a path, so nothing that could step elsewhere. */
++function idOf(value: string): string {
++    if (typeof value !== 'string' || !/^[\w-]{1,64}$/.test(value)) {
++        throw new SsoError(404, 'Not found.', 'not_found');
++    }
++
++    return value;
++}
++
++/** `undefined` when it is neither a whole number nor absent. */
++const nullable = (value: unknown): number | null | undefined =>
++    value === null || value === undefined ? null : Number.isInteger(value) ? (value as number) : undefined;
++
++function quotaIn(value: any): Quota | null | undefined {
++    if (value === null || value === undefined) {
++        return null;
++    }
++    const { credits, starts_at: startsAt, ends_at: endsAt } = value;
++
++    return [credits, startsAt, endsAt].every(Number.isInteger) ? { credits, startsAt, endsAt } : undefined;
++}
++
++function subscriptionIn(body: any): Subscription | null {
++    const status = STATUSES.find((known) => known === body?.status);
++    const endsAt = nullable(body?.ends_at);
++    const graceEndsAt = nullable(body?.grace_ends_at);
++    const monthlyAmount = nullable(body?.monthly_amount);
++    const quota = quotaIn(body?.quota);
++    if (!status || endsAt === undefined || graceEndsAt === undefined || monthlyAmount === undefined) {
++        return null;
++    }
++
++    return quota === undefined ? null : { status, endsAt, graceEndsAt, monthlyAmount, quota };
++}
++
++function invoiceIn(value: any): Invoice | null {
++    const status = INVOICE_STATUSES.find((known) => known === value?.status);
++    const paidAt = nullable(value?.paid_at);
++    const lines: any[] | null = Array.isArray(value?.lines) ? value.lines : null;
++    if (
++        !status ||
++        paidAt === undefined ||
++        !lines?.every((line) => typeof line?.app === 'string' && Number.isInteger(line.monthly_amount)) ||
++        typeof value.number !== 'string' ||
++        ![value.months, value.amount, value.created_at].every(Number.isInteger)
++    ) {
++        return null;
++    }
++
++    return {
++        number: value.number,
++        status,
++        months: value.months,
++        amount: value.amount,
++        createdAt: value.created_at,
++        paidAt,
++        lines: lines.map((line) => ({ app: line.app, monthlyAmount: line.monthly_amount })),
++    };
++}
++
++function invoicesIn(body: any): Invoice[] | null {
++    const invoices: (Invoice | null)[] | null = Array.isArray(body?.invoices) ? body.invoices.map(invoiceIn) : null;
++
++    return invoices?.every((invoice) => invoice !== null) ? (invoices as Invoice[]) : null;
++}
++
++/** A page to send a browser to, and so nothing but a web address. */
++const addressIn = (body: any): string | null =>
++    typeof body?.url === 'string' && /^https?:\/\//i.test(body.url) ? body.url : null;
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/index.ts packages/sso-sas-nuxt/src/runtime/core/index.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/index.ts	2026-12-17 11:49:30
++++ packages/sso-sas-nuxt/src/runtime/core/index.ts	2026-12-17 15:53:31
+@@ -1,4 +1,5 @@
+ /** The framework-free core, for a server other than Nuxt. Cookies and routes are that adapter's job. */
++export type { BillingMonths, Invoice, Quota, SsoBilling, Subscription } from './billing';
+ export { appLink, loadConfig, type SsoConfig } from './config';
+ export type { NoticeResult } from './notices';
+ export { isAllowedOrigin, safeReturnTo } from './origin';
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/platform.ts packages/sso-sas-nuxt/src/runtime/core/platform.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/platform.ts	2026-12-17 11:49:30
++++ packages/sso-sas-nuxt/src/runtime/core/platform.ts	2026-12-17 15:52:35
+@@ -13,6 +13,7 @@
+     name: string | null;
+     email: string | null;
+     emailVerified: boolean;
++    twoFactor: boolean;
+     tenants: Tenant[];
+ }
+ 
+@@ -24,7 +25,7 @@
+     logger: Pick<Console, 'warn'>;
+ }
+ 
+-const unreachable = () => new SsoError(503, 'The sign-in platform could not be reached.');
++export const unreachable = () => new SsoError(503, 'The sign-in platform could not be reached.');
+ 
+ /** What this application asks of the platform. Anything that is not a clear answer is a 503. */
+ export function platformClient({ config, fetch, timeoutMs, now, logger }: PlatformOptions) {
+@@ -95,6 +96,7 @@
+                 name: text(body.name),
+                 email: text(body.email),
+                 emailVerified: body.email_verified === true,
++                twoFactor: body.two_factor === true,
+                 tenants: tenantsIn(body.tenants),
+             };
+         },
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/sso.ts packages/sso-sas-nuxt/src/runtime/core/sso.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/sso.ts	2026-12-17 11:49:30
++++ packages/sso-sas-nuxt/src/runtime/core/sso.ts	2026-12-17 15:52:35
+@@ -1,3 +1,4 @@
++import { billingClient, type SsoBilling } from './billing';
+ import type { SsoConfig } from './config';
+ import type { Context } from './context';
+ import { isId } from './crypto';
+@@ -39,6 +40,7 @@
+     accessToken(sessionId: string | undefined): Promise<string | null>;
+     backchannelLogout(token: string | undefined): Promise<NoticeResult>;
+     event(token: string | undefined): Promise<NoticeResult>;
++    billing: SsoBilling;
+ }
+ 
+ export function createSso({
+@@ -71,5 +73,6 @@
+         accessToken: (sessionId) => accessToken(context, sessionId),
+         backchannelLogout: (token) => receive(context, token, 200),
+         event: (token) => receive(context, token, 202),
++        billing: billingClient(context, { fetch, timeoutMs }),
+     };
+ }
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/standing.ts packages/sso-sas-nuxt/src/runtime/core/standing.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/standing.ts	2026-12-17 11:52:03
++++ packages/sso-sas-nuxt/src/runtime/core/standing.ts	2026-12-17 15:51:26
+@@ -92,8 +92,8 @@
+         return end(context, sessionId);
+     }
+ 
+-    const { name, email, emailVerified, tenants } = claims;
+-    Object.assign(grant, { name, email, emailVerified, tenants, checkedAt: now });
++    const { name, email, emailVerified, twoFactor, tenants } = claims;
++    Object.assign(grant, { name, email, emailVerified, twoFactor, tenants, checkedAt: now });
+     if (changed > grant.synced) {
+         grant.userId = await syncAccount(context, claims);
+         grant.synced = changed;
+@@ -135,6 +135,10 @@
+     await context.grants.save(sessionId, grant);
+ }
+ 
+-function sessionOf({ sub, userId, name, email, emailVerified, tenants, signedInAt }: Grant): Session {
+-    return { sub, userId, name, email, emailVerified, tenants, signedInAt };
++function sessionOf(grant: Grant): Session {
++    const { sub, userId, name, email, emailVerified, tenants, signedInAt } = grant;
++    // A session stored before this was kept says nothing, which is not a yes.
++    const twoFactor = grant.twoFactor === true;
++
++    return { sub, userId, name, email, emailVerified, twoFactor, tenants, signedInAt };
+ }
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/types.ts packages/sso-sas-nuxt/src/runtime/core/types.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/core/types.ts	2026-12-17 10:18:59
++++ packages/sso-sas-nuxt/src/runtime/core/types.ts	2026-12-17 15:52:35
+@@ -19,6 +19,8 @@
+     name: string | null;
+     email: string | null;
+     emailVerified: boolean;
++    /** Whether the account signs in with a second step. `false` when the platform does not say. */
++    twoFactor: boolean;
+     tenants: Tenant[];
+ }
+ 
+@@ -38,6 +40,7 @@
+     name: string | null;
+     email: string | null;
+     emailVerified: boolean;
++    twoFactor: boolean;
+     tenants: Tenant[];
+     /** Seconds since the epoch. */
+     signedInAt: number;
+@@ -75,6 +78,10 @@
+     constructor(
+         public status: number,
+         message: string,
++        /** The platform's name for the refusal, such as `actor_not_allowed`. */
++        public code: string | null = null,
++        /** What it said about each field of a request it could not accept. */
++        public fields: Record<string, string[]> | null = null,
+     ) {
+         super(message);
+         this.name = 'SsoError';
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/server/utils/billing.ts packages/sso-sas-nuxt/src/runtime/server/utils/billing.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/server/utils/billing.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/src/runtime/server/utils/billing.ts	2026-12-17 15:54:14
+@@ -0,0 +1,57 @@
++import { createError, getCookie, type H3Event } from 'h3';
++
++import type { BillingMonths, Invoice, SsoBilling, Subscription } from '../../core/billing';
++import type { SsoContext } from '../../core/types';
++import { cookiesOf, httpError, requireSso, useSsoServer, type SsoEvent, type SsoRequestOptions } from './sso';
++
++/** The billing of an organisation, as the person behind this request. */
++export interface SsoRequestBilling {
++    subscription(tenant: string): Promise<Subscription>;
++    invoices(tenant: string): Promise<Invoice[]>;
++    createInvoice(tenant: string, months: BillingMonths): Promise<Invoice>;
++    /** The address of the payment page; `returnTo` is a path of yours it sends the person back to. */
++    pay(tenant: string, number: string, returnTo: string): Promise<string>;
++    check(tenant: string, number: string): Promise<Invoice>;
++}
++
++/**
++ * Every call needs someone signed in, from this application (401 and 403 otherwise). Who may see the
++ * invoices and pay them is the platform's to say: it answers 403 with `data.code`.
++ */
++export function useSsoBilling(event: SsoEvent, options: SsoRequestOptions = {}): SsoRequestBilling {
++    async function signedIn<T>(
++        ask: (billing: SsoBilling, session: string | undefined, person: SsoContext) => Promise<T>,
++    ): Promise<T> {
++        const person = await requireSso(event, options);
++        const sso = useSsoServer();
++        const session = getCookie(event as H3Event, cookiesOf(sso.config).session);
++
++        return ask(sso.billing, session, person).catch(httpError);
++    }
++
++    return {
++        subscription: (tenant) =>
++            signedIn((billing, _, person) => {
++                // The platform is asked with the client's own secret, which reads any organisation.
++                if (!person.isMember(tenant)) {
++                    throw createError({ statusCode: 404, message: 'Not found.' });
++                }
++
++                return billing.subscription(tenant);
++            }),
++        invoices: (tenant) => signedIn((billing, session) => billing.invoices(session, tenant)),
++        createInvoice: (tenant, months) =>
++            signedIn((billing, session) => billing.createInvoice(session, tenant, months)),
++        pay: (tenant, number, returnTo) =>
++            signedIn((billing, session) => billing.pay(session, tenant, number, returnTo)),
++        check: (tenant, number) => signedIn((billing, session) => billing.check(session, tenant, number)),
++    };
++}
++
++/**
++ * For the application's own use, such as a job or a widget, where nobody is signed in. It checks no
++ * one: never pass it an organisation a visitor named.
++ */
++export function getSsoSubscription(tenant: string): Promise<Subscription> {
++    return useSsoServer().billing.subscription(tenant).catch(httpError);
++}
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/server/utils/sso.ts packages/sso-sas-nuxt/src/runtime/server/utils/sso.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/server/utils/sso.ts	2026-12-17 11:50:33
++++ packages/sso-sas-nuxt/src/runtime/server/utils/sso.ts	2026-12-17 15:54:14
+@@ -70,7 +70,8 @@
+ 
+ export function httpError(error: unknown): never {
+     if (error instanceof SsoError) {
+-        throw createError({ statusCode: error.status, message: error.message });
++        const data = { code: error.code, fields: error.fields };
++        throw createError({ statusCode: error.status, message: error.message, data });
+     }
+     throw error;
+ }
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/testing/index.ts packages/sso-sas-nuxt/src/runtime/testing/index.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/src/runtime/testing/index.ts	2026-12-17 10:18:59
++++ packages/sso-sas-nuxt/src/runtime/testing/index.ts	2026-12-17 15:53:31
+@@ -6,16 +6,20 @@
+ import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+ import type { AddressInfo } from 'node:net';
+ 
++import type { Invoice, Subscription } from '../core/billing';
+ import type { Tenant } from '../core/types';
+ 
+ const BACKCHANNEL = 'http://schemas.openid.net/event/backchannel-logout';
+ const KID = 'test-key';
++const DAY = 24 * 60 * 60;
++const FREE: Subscription = { status: 'free', endsAt: null, graceEndsAt: null, monthlyAmount: null, quota: null };
+ 
+ interface Person {
+     name: string | null;
+     email: string | null;
+     tenants: Tenant[];
+     suspended: boolean;
++    twoFactor: boolean;
+ }
+ 
+ export class FakePlatform {
+@@ -28,6 +32,11 @@
+     authorizeCalls = 0;
+     /** Every request made to the token endpoint. */
+     readonly tokenRequests: URLSearchParams[] = [];
++    /** Every request made to the billing API. */
++    readonly billingRequests: { method: string; path: string; body: Record<string, unknown> | null }[] = [];
++    private readonly subscriptions = new Map<string, Subscription>();
++    private readonly invoices = new Map<string, { tenant: string; returnTo: string; invoice: Invoice }>();
++    private appUrl = 'http://localhost:3000';
+ 
+     private readonly people = new Map<string, Person>();
+     private readonly codes = new Map<string, string>();
+@@ -60,6 +69,8 @@
+ 
+     /** The settings an application needs. */
+     env(appUrl = 'http://localhost:3000'): Record<string, string> {
++        this.appUrl = appUrl;
++
+         return {
+             SSO_SAS_URL: this.url,
+             SSO_SAS_CLIENT_ID: this.clientId,
+@@ -71,7 +82,7 @@
+ 
+     /** Someone with an account at the platform. */
+     person(sub: string, name: string, email: string): this {
+-        this.people.set(sub, { name, email, tenants: [], suspended: false });
++        this.people.set(sub, { name, email, tenants: [], suspended: false, twoFactor: false });
+ 
+         return this;
+     }
+@@ -83,6 +94,13 @@
+         return this;
+     }
+ 
++    /** Whether their account signs in with a second step. */
++    twoFactor(sub: string, enabled = true): this {
++        this.find(sub).twoFactor = enabled;
++
++        return this;
++    }
++
+     rename(sub: string, name: string): this {
+         this.find(sub).name = name;
+ 
+@@ -96,6 +114,45 @@
+         return this;
+     }
+ 
++    /**
++     * How an organisation stands with the application: paid for the next 30 days unless said otherwise.
++     * An organisation someone was granted, and never subscribed, has it for free.
++     */
++    subscribe(tenant: string, subscription: Partial<Subscription> = {}): this {
++        const now = Math.floor(this.now() / 1000);
++        const endsAt = subscription.endsAt ?? now + 30 * DAY;
++        this.subscriptions.set(
++            tenant,
++            subscription.status === 'free'
++                ? FREE
++                : {
++                      status: 'active',
++                      endsAt,
++                      graceEndsAt: endsAt + 7 * DAY,
++                      monthlyAmount: 150_000,
++                      quota: { credits: 10_000, startsAt: now, endsAt },
++                      ...subscription,
++                  },
++        );
++
++        return this;
++    }
++
++    /** The invoice is paid, and the organisation's time runs on from where it stood. */
++    settle(number: string): this {
++        const found = this.invoices.get(number);
++        if (!found) {
++            throw new Error(`no invoice ${number}`);
++        }
++        const { tenant, invoice } = found;
++        const now = Math.floor(this.now() / 1000);
++        const from = Math.max(now, this.subscriptions.get(tenant)?.endsAt ?? now);
++        invoice.status = 'paid';
++        invoice.paidAt = now;
++
++        return this.subscribe(tenant, { endsAt: from + invoice.months * 30 * DAY });
++    }
++
+     /** Whom the sign-in page approves when a browser visits it; `null` refuses. */
+     approve(sub: string | null): this {
+         this.approving = sub;
+@@ -126,6 +183,13 @@
+         this.down = true;
+     }
+ 
++    /** The end of `goDown`. */
++    comeBack(): this {
++        this.down = false;
++
++        return this;
++    }
++
+     /** A `logout_token` as the platform pushes it when someone signs out. */
+     logoutToken(sub: string): Promise<string> {
+         return this.message(sub, BACKCHANNEL, {});
+@@ -160,6 +224,105 @@
+         });
+     }
+ 
++    private billing(
++        authorization: string | undefined,
++        tenant: string,
++        rest: string,
++        sent: Record<string, unknown> | null,
++        json: (status: number, body: object) => void,
++    ): void {
++        const refuse = (status: number, error: string) => json(status, { error, message: `refused: ${error}` });
++        const basic = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString('base64');
++        if (authorization !== `Basic ${basic}`) {
++            return refuse(401, 'invalid_client');
++        }
++        const granted = [...this.people.values()].some((person) => person.tenants.some((it) => it.id === tenant));
++        const subscription = this.subscriptions.get(tenant) ?? (granted ? FREE : undefined);
++        if (!subscription) {
++            return refuse(403, 'application_unavailable');
++        }
++        if (rest === 'subscription') {
++            const { status, endsAt, graceEndsAt, monthlyAmount, quota } = subscription;
++
++            return json(200, {
++                status,
++                ends_at: endsAt,
++                grace_ends_at: graceEndsAt,
++                monthly_amount: monthlyAmount,
++                quota: quota && { credits: quota.credits, starts_at: quota.startsAt, ends_at: quota.endsAt },
++            });
++        }
++
++        const sub = this.access.get(String(sent?.actor_token ?? ''));
++        const person = sub ? this.people.get(sub) : undefined;
++        if (!person || person.suspended) {
++            return refuse(401, 'invalid_actor');
++        }
++        const pass = person.tenants
++            .find((it) => it.id === tenant)
++            ?.permissions.find((permission) => permission.endsWith('.billing'));
++        if (!pass) {
++            return refuse(403, 'actor_not_allowed');
++        }
++        const invalid = (field: string) =>
++            json(422, { message: `invalid: ${field}`, errors: { [field]: [`invalid: ${field}`] } });
++        const described = ({ createdAt, paidAt, lines, ...invoice }: Invoice) => ({
++            ...invoice,
++            created_at: createdAt,
++            paid_at: paidAt,
++            lines: lines.map((line) => ({ app: line.app, monthly_amount: line.monthlyAmount })),
++        });
++        const own = [...this.invoices.values()].filter((it) => it.tenant === tenant);
++
++        if (rest === 'invoices/list') {
++            return json(200, { invoices: own.map((it) => described(it.invoice)).reverse() });
++        }
++        if (rest === 'invoices') {
++            const months = sent?.months as number;
++            const monthly = subscription.monthlyAmount;
++            if (![1, 3, 6, 12].includes(months)) {
++                return invalid('months');
++            }
++            if (monthly === null) {
++                return invalid('billing');
++            }
++            const waiting = own.find((it) => it.invoice.status === 'pending' && it.invoice.months === months);
++            const invoice: Invoice = waiting?.invoice ?? {
++                number: `INV-${++this.issued}`,
++                status: 'pending',
++                months,
++                amount: monthly * months,
++                createdAt: Math.floor(this.now() / 1000),
++                paidAt: null,
++                // `demo.billing` is the pass for the application the catalogue calls `DEMO`.
++                lines: [{ app: pass.slice(0, -'.billing'.length).toUpperCase(), monthlyAmount: monthly }],
++            };
++            if (!waiting) {
++                this.invoices.set(invoice.number, { tenant, returnTo: this.appUrl, invoice });
++            }
++
++            return json(201, described(invoice));
++        }
++
++        const [, number, action] = /^invoices\/([^/]+)\/(payment|status)$/.exec(rest) ?? [];
++        const found = own.find((it) => it.invoice.number === number);
++        if (!found) {
++            return refuse(404, 'not_found');
++        }
++        if (action === 'status') {
++            return json(200, described(found.invoice));
++        }
++        const back = URL.parse(String(sent?.return_url ?? ''));
++        if (back?.origin !== new URL(this.appUrl).origin) {
++            return invalid('return_url');
++        }
++        if (found.invoice.status !== 'pending') {
++            return invalid('billing');
++        }
++        found.returnTo = back.href;
++        json(200, { url: `${this.url}/pay/${found.invoice.number}` });
++    }
++
+     private find(sub: string): Person {
+         const person = this.people.get(sub);
+         if (!person) {
+@@ -198,6 +361,14 @@
+ 
+             return redirect(back);
+         }
++        // The payment page: visiting it pays.
++        const page = /^\/pay\/([^/]+)$/.exec(url.pathname);
++        const paying = page && this.invoices.get(page[1]!);
++        if (paying) {
++            this.settle(paying.invoice.number);
++
++            return redirect(new URL(paying.returnTo));
++        }
+         if (url.pathname === '/oauth/logout') {
+             return redirect(new URL(url.searchParams.get('post_logout_redirect_uri') ?? ''));
+         }
+@@ -210,7 +381,16 @@
+         if (url.pathname === '/api/oauth/userinfo') {
+             return this.userinfo(request.headers.authorization?.replace(/^Bearer /, '') ?? '', json);
+         }
++        const billing = /^\/api\/tenants\/([^/]+)\/(.+)$/.exec(url.pathname);
++        if (billing) {
++            let body = '';
++            for await (const chunk of request) body += chunk;
++            const sent = body ? (JSON.parse(body) as Record<string, unknown>) : null;
++            this.billingRequests.push({ method: request.method ?? 'GET', path: url.pathname, body: sent });
+ 
++            return this.billing(request.headers.authorization, billing[1]!, billing[2]!, sent, json);
++        }
++
+         json(404, { error: 'not_found' });
+     }
+ 
+@@ -261,6 +441,7 @@
+             name: person.name,
+             email: person.email,
+             email_verified: true,
++            two_factor: person.twoFactor,
+             tenants: person.tenants.map(({ appRole, ...tenant }) => ({ ...tenant, app_role: appRole })),
+         });
+     }
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/billing.test.ts packages/sso-sas-nuxt/test/billing.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/billing.test.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/test/billing.test.ts	2026-12-17 15:53:04
+@@ -0,0 +1,198 @@
++import { afterEach, beforeEach, describe, expect, it } from 'vitest';
++
++import { tenant, world, type World } from './helpers';
++
++let w: World;
++
++beforeEach(async () => {
++    w = await world();
++});
++afterEach(() => w.stop());
++
++/** A platform of its own for a test that needs other settings. */
++async function another(...options: Parameters<typeof world>) {
++    await w.stop();
++    w = await world(...options);
++}
++
++const QUOTA = { credits: 10_000, startsAt: 1_800_000_000, endsAt: 1_802_592_000 };
++const PAID = {
++    status: 'active' as const,
++    endsAt: 1_802_592_000,
++    graceEndsAt: 1_803_196_800,
++    monthlyAmount: 150_000,
++    quota: QUOTA,
++};
++
++describe('the subscription', () => {
++    it('reads a subscription with nobody signed in', async () => {
++        w.platform.subscribe('toko-sari', PAID);
++
++        expect(await w.sso.billing.subscription('toko-sari')).toEqual(PAID);
++        expect(w.platform.billingRequests).toEqual([
++            { method: 'GET', path: '/api/tenants/toko-sari/subscription', body: null },
++        ]);
++    });
++
++    it('gives a free application no dates and no quota', async () => {
++        w.platform.subscribe('toko-sari', { status: 'free' });
++
++        expect(await w.sso.billing.subscription('toko-sari')).toEqual({
++            status: 'free',
++            endsAt: null,
++            graceEndsAt: null,
++            monthlyAmount: null,
++            quota: null,
++        });
++    });
++
++    it('refuses an organisation the application is not switched on for', async () => {
++        await expect(w.sso.billing.subscription('toko-lain')).rejects.toMatchObject({
++            status: 403,
++            code: 'application_unavailable',
++        });
++    });
++
++    it.each(['a/b', '..', '.', '', 'a?b', 'x'.repeat(65)])('sends nothing for the id %j', async (id) => {
++        await expect(w.sso.billing.subscription(id)).rejects.toMatchObject({ status: 404 });
++        expect(w.platform.billingRequests).toEqual([]);
++    });
++});
++
++describe('when it cannot tell, the answer is 503', () => {
++    const cannotTell = async () => {
++        await expect(w.sso.billing.subscription('toko-sari')).rejects.toMatchObject({ status: 503 });
++    };
++
++    it('with the platform down', async () => {
++        w.platform.goDown();
++
++        await cannotTell();
++    });
++
++    it('with a client secret the platform refuses, saying so in the log', async () => {
++        const warnings: string[] = [];
++        await another({ SSO_SAS_CLIENT_SECRET: 'wrong' }, { logger: { warn: (text: string) => warnings.push(text) } });
++
++        await cannotTell();
++        expect(warnings.join()).toContain('SSO_SAS_CLIENT_ID');
++    });
++
++    it.each([
++        ['a proxy that refuses on its own', () => new Response('Forbidden', { status: 403 })],
++        ['a proxy that finds no page', () => Response.json({ message: 'Not Found' }, { status: 404 })],
++        ['a status it does not know', () => Response.json({ status: 'paused' })],
++        ['a quota it cannot read', () => Response.json({ status: 'active', quota: { credits: 'many' } })],
++    ])('with %s', async (_, answer) => {
++        await another({}, { fetch: async () => answer() });
++
++        await cannotTell();
++    });
++});
++
++describe('invoices and payment', () => {
++    const owner = { ...tenant('toko-sari', 'owner'), permissions: ['demo.access', 'demo.billing'] };
++    let session: string;
++
++    beforeEach(async () => {
++        w.platform.grant('sub-sari', [owner]);
++        w.platform.subscribe('toko-sari', { status: 'lapsed' });
++        session = await w.signIn();
++    });
++
++    const raise = () => w.sso.billing.createInvoice(session, 'toko-sari', 3);
++    const lastBody = () => w.platform.billingRequests.at(-1)?.body;
++
++    it('raises a renewal and lists it', async () => {
++        const invoice = await raise();
++
++        expect(invoice).toEqual({
++            number: expect.any(String),
++            status: 'pending',
++            months: 3,
++            amount: 450_000,
++            createdAt: expect.any(Number),
++            paidAt: null,
++            lines: [{ app: 'DEMO', monthlyAmount: 150_000 }],
++        });
++        expect(lastBody()).toEqual({ actor_token: expect.stringContaining('access-'), months: 3 });
++        expect(await w.sso.billing.invoices(session, 'toko-sari')).toEqual([invoice]);
++    });
++
++    it('opens a payment page that brings them back', async () => {
++        const { number } = await raise();
++
++        const url = await w.sso.billing.pay(session, 'toko-sari', number, '/tagihan');
++
++        expect(url).toBe(`${w.platform.url}/pay/${number}`);
++        expect(lastBody()?.return_url).toBe('http://localhost:3000/tagihan');
++    });
++
++    it('sees the invoice paid and the subscription running', async () => {
++        const { number } = await raise();
++        w.platform.settle(number);
++
++        const checked = await w.sso.billing.check(session, 'toko-sari', number);
++
++        expect(checked).toMatchObject({ number, status: 'paid', paidAt: expect.any(Number) });
++        expect((await w.sso.billing.subscription('toko-sari')).status).toBe('active');
++    });
++
++    it('refuses someone who may not pay', async () => {
++        w.platform.grant('sub-sari', [tenant('toko-sari')]);
++
++        await expect(raise()).rejects.toMatchObject({ status: 403, code: 'actor_not_allowed' });
++    });
++
++    it.each([undefined, 'x'.repeat(43)])('asks nothing for someone who is not signed in (%j)', async (nobody) => {
++        await expect(w.sso.billing.invoices(nobody, 'toko-sari')).rejects.toMatchObject({ status: 401 });
++        expect(w.platform.billingRequests).toEqual([]);
++    });
++
++    it('renews an expired access token before paying', async () => {
++        const { number } = await raise();
++        w.travel(900);
++
++        await w.sso.billing.pay(session, 'toko-sari', number, '/tagihan');
++
++        expect(w.platform.refreshCalls).toBe(1);
++    });
++
++    it('asks for a new sign-in when the platform no longer takes the token', async () => {
++        w.platform.expireAccessTokens();
++
++        await expect(raise()).rejects.toMatchObject({ status: 401, code: 'invalid_actor' });
++    });
++
++    it('keeps the session when the platform is down', async () => {
++        const { number } = await raise();
++        w.platform.goDown();
++
++        await expect(w.sso.billing.check(session, 'toko-sari', number)).rejects.toMatchObject({ status: 503 });
++
++        w.platform.comeBack();
++        expect((await w.sso.billing.check(session, 'toko-sari', number)).status).toBe('pending');
++    });
++
++    it('passes on what the platform said about a field', async () => {
++        const { number } = await raise();
++
++        await expect(
++            w.sso.billing.pay(session, 'toko-sari', number, 'https://jahat.example/x'),
++        ).rejects.toMatchObject({ status: 422, fields: { return_url: expect.any(Array) } });
++    });
++
++    it('does not find an invoice of another organisation', async () => {
++        const { number } = await raise();
++        w.platform.subscribe('toko-lain');
++        w.platform.grant('sub-sari', [owner, { ...owner, id: 'toko-lain' }]);
++
++        await expect(w.sso.billing.check(session, 'toko-lain', number)).rejects.toMatchObject({ status: 404 });
++    });
++
++    it.each(['../payment', 'a/b', '..', ''])('sends nothing for the invoice number %j', async (number) => {
++        await expect(w.sso.billing.check(session, 'toko-sari', number)).rejects.toMatchObject({ status: 404 });
++        await expect(w.sso.billing.pay(session, 'toko-sari', number, '/')).rejects.toMatchObject({ status: 404 });
++        expect(w.platform.billingRequests).toEqual([]);
++    });
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/checks.test.ts packages/sso-sas-nuxt/test/checks.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/checks.test.ts	2026-12-17 11:50:33
++++ packages/sso-sas-nuxt/test/checks.test.ts	2026-12-17 15:51:39
+@@ -31,11 +31,31 @@
+         const session = await w.sso.check(await w.signIn());
+ 
+         expect(Object.keys(session!).sort()).toEqual(
+-            ['email', 'emailVerified', 'name', 'signedInAt', 'sub', 'tenants', 'userId'],
++            ['email', 'emailVerified', 'name', 'signedInAt', 'sub', 'tenants', 'twoFactor', 'userId'],
+         );
+         expect(session).toMatchObject({ sub: 'sub-sari', userId: 'u-sub-sari', name: 'Sari Wijaya' });
+     });
+ 
++    it('picks up two-step verification turned off since sign-in', async () => {
++        w.platform.twoFactor('sub-sari');
++        const session = await w.signIn();
++        expect((await w.sso.check(session))?.twoFactor).toBe(true);
++
++        w.platform.twoFactor('sub-sari', false);
++        w.travel(61);
++
++        expect((await w.sso.check(session))?.twoFactor).toBe(false);
++    });
++
++    it('reads a session stored by the previous version as not verified', async () => {
++        const session = await w.signIn();
++        const key = grantKey(session);
++        const { twoFactor: _, ...older } = JSON.parse((await w.store.get(key))!);
++        await w.store.set(key, JSON.stringify(older), 3600);
++
++        expect((await w.sso.check(session))?.twoFactor).toBe(false);
++    });
++
+     it('shows a lost tenant at the next check', async () => {
+         const session = await w.signIn();
+         w.platform.grant('sub-sari', [tenant('toko-baru')]);
+@@ -307,7 +327,7 @@
+         userId: 'u',
+         name: null,
+         email: null,
+-        emailVerified: false,
++        emailVerified: false, twoFactor: false,
+         signedInAt: 0,
+         tenants: [{ ...tenant('a'), appRole: 'admin' }, tenant('b', 'owner')],
+     });
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/billing.test.ts packages/sso-sas-nuxt/test/e2e/billing.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/billing.test.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/test/e2e/billing.test.ts	2026-12-17 15:53:56
+@@ -0,0 +1,112 @@
++import { fileURLToPath } from 'node:url';
++
++import { setup } from '@nuxt/test-utils/e2e';
++import { afterAll, beforeEach, describe, expect, it } from 'vitest';
++
++import { FakePlatform } from '../../src/runtime/testing';
++import { browser } from './browser';
++
++const PORT = 3794;
++const APP = `http://localhost:${PORT}`;
++const platform = await FakePlatform.start();
++const tenant = (permissions: string[]) => [
++    { id: 'toko-sari', slug: 'toko-sari', name: 'Toko Sari', role: 'owner', appRole: 'admin', permissions },
++];
++platform
++    .person('sub-sari', 'Sari Wijaya', 'sari@example.test')
++    .grant('sub-sari', tenant(['demo.access', 'demo.billing']))
++    .person('sub-budi', 'Budi Santoso', 'budi@example.test')
++    .grant('sub-budi', tenant(['demo.access']));
++
++async function signIn(sub = 'sub-sari') {
++    const jar = browser();
++    const start = await jar.send('/auth/sso-sas/redirect');
++    const state = new URL(start.headers.get('location')!).searchParams.get('state')!;
++    const query = new URLSearchParams({ code: platform.authorize(sub), state, iss: platform.url });
++    await jar.send(`/auth/sso-sas/callback?${query}`);
++
++    return jar;
++}
++
++const post = (jar: ReturnType<typeof browser>, path: string, body: object = {}, origin = APP) =>
++    jar.send(path, {
++        method: 'POST',
++        headers: { origin, 'content-type': 'application/json' },
++        body: JSON.stringify(body),
++    });
++const askedAbout = (id: string) => platform.billingRequests.filter((request) => request.path.includes(`/${id}/`));
++
++describe('billing in a Nuxt server', async () => {
++    await setup({
++        rootDir: fileURLToPath(new URL('../../playground', import.meta.url)),
++        server: true,
++        browser: false,
++        port: PORT,
++        env: platform.env(APP),
++    });
++
++    beforeEach(() => {
++        platform.subscribe('toko-sari', { status: 'grace' }).subscribe('toko-lain');
++        platform.billingRequests.length = 0;
++    });
++    afterAll(() => platform.stop());
++
++    it('lets an owner raise, pay and see an invoice paid', async () => {
++        const jar = await signIn();
++        const raised = await post(jar, '/api/billing/toko-sari/invoices', { months: 1 });
++        const { number, status } = await raised.json();
++        expect(status).toBe('pending');
++
++        const paying = await post(jar, `/api/billing/toko-sari/invoices/${number}/pay`);
++        const { url } = await paying.json();
++        const back = await globalThis.fetch(url, { redirect: 'manual' });
++        expect(back.headers.get('location')).toBe(`${APP}/tagihan`);
++
++        const checked = await post(jar, `/api/billing/toko-sari/invoices/${number}/check`);
++        expect((await checked.json()).status).toBe('paid');
++        const page = await (await jar.send('/api/billing/toko-sari')).json();
++        expect(page.subscription.status).toBe('active');
++        expect(page.invoices).toEqual([expect.objectContaining({ number, status: 'paid' })]);
++    });
++
++    it('hides an organisation the person does not belong to', async () => {
++        const jar = await signIn();
++
++        const response = await jar.send('/api/billing/toko-lain');
++
++        expect(response.status).toBe(404);
++        expect(askedAbout('toko-lain')).toEqual([]);
++    });
++
++    it('refuses a payment sent from another site', async () => {
++        const jar = await signIn();
++
++        for (const path of ['invoices', 'invoices/INV-1/pay', 'invoices/INV-1/check']) {
++            const response = await post(jar, `/api/billing/toko-sari/${path}`, { months: 1 }, 'https://jahat.example');
++            expect(response.status).toBe(403);
++        }
++        expect(platform.billingRequests).toEqual([]);
++    });
++
++    it('asks a visitor to sign in', async () => {
++        expect((await browser().send('/api/billing/toko-sari')).status).toBe(401);
++        expect((await post(browser(), '/api/billing/toko-sari/invoices', { months: 1 })).status).toBe(401);
++        expect(platform.billingRequests).toEqual([]);
++    });
++
++    it('tells the page why someone may not pay', async () => {
++        const jar = await signIn('sub-budi');
++
++        const response = await post(jar, '/api/billing/toko-sari/invoices', { months: 1 });
++
++        expect(response.status).toBe(403);
++        expect((await response.json()).data).toEqual({ code: 'actor_not_allowed', fields: null });
++    });
++
++    it('reads a subscription for the application itself', async () => {
++        const response = await browser().send('/api/subscription/toko-sari');
++
++        expect(response.status).toBe(200);
++        expect((await response.json()).status).toBe('grace');
++    });
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/browser.ts packages/sso-sas-nuxt/test/e2e/browser.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/browser.ts	2026-12-17 11:47:48
++++ packages/sso-sas-nuxt/test/e2e/browser.ts	2026-12-17 15:54:44
+@@ -1,7 +1,7 @@
+ import { fetch } from '@nuxt/test-utils/e2e';
+ 
+ /** Keeps cookies between requests, the way a browser does. */
+-export function browser() {
++export function browser(request: (path: string, init: RequestInit) => Promise<Response> = fetch) {
+     const cookies = new Map<string, string>();
+     const set: string[] = [];
+ 
+@@ -9,7 +9,7 @@
+         cookies,
+         set,
+         async send(path: string, init: RequestInit = {}) {
+-            const response = await fetch(path, {
++            const response = await request(path, {
+                 ...init,
+                 redirect: 'manual',
+                 headers: {
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/bun.test.ts packages/sso-sas-nuxt/test/e2e/bun.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/e2e/bun.test.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/test/e2e/bun.test.ts	2026-12-17 15:54:55
+@@ -0,0 +1,89 @@
++import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
++import { readFileSync } from 'node:fs';
++import { fileURLToPath } from 'node:url';
++
++import { afterAll, beforeAll, describe, expect, it } from 'vitest';
++
++import { FakePlatform } from '../../src/runtime/testing';
++import { browser } from './browser';
++
++const PORT = 3793;
++const APP = `http://localhost:${PORT}`;
++const root = fileURLToPath(new URL('../..', import.meta.url));
++
++describe('the package on Bun', () => {
++    let platform: FakePlatform;
++    let server: ChildProcess;
++    let log = '';
++
++    beforeAll(async () => {
++        platform = await FakePlatform.start();
++        platform
++            .person('sub-sari', 'Sari Wijaya', 'sari@example.test')
++            .grant('sub-sari', [
++                {
++                    id: 'toko-sari',
++                    slug: 'toko-sari',
++                    name: 'Toko Sari',
++                    role: 'owner',
++                    appRole: 'admin',
++                    permissions: ['demo.access', 'demo.billing'],
++                },
++            ])
++            .subscribe('toko-sari');
++
++        const build = spawnSync('npx', ['nuxi', 'build', 'playground'], {
++            cwd: root,
++            env: { ...process.env, NODE_ENV: 'production', NITRO_PRESET: 'bun' },
++            encoding: 'utf8',
++        });
++        expect(build.status, build.stderr).toBe(0);
++        const built = JSON.parse(readFileSync(`${root}/playground/.output/nitro.json`, 'utf8'));
++        expect(built.preset).toBe('bun');
++
++        server = spawn('bun', ['playground/.output/server/index.mjs'], {
++            cwd: root,
++            env: { ...process.env, ...platform.env(APP), NODE_ENV: 'production', PORT: String(PORT) },
++        });
++        server.stdout!.on('data', (chunk) => (log += chunk));
++        server.stderr!.on('data', (chunk) => (log += chunk));
++
++        for (let waited = 0; waited < 100; waited++) {
++            const up = await fetch(`${APP}/auth/sso-sas/session`).catch(() => null);
++            if (up) return;
++            await new Promise((resolve) => setTimeout(resolve, 100));
++        }
++        throw new Error(`the server did not start:\n${log}`);
++    });
++
++    afterAll(async () => {
++        server?.kill();
++        await platform.stop();
++    });
++
++    it('serves sign-in and billing when built for Bun', async () => {
++        const jar = browser((path, init) => fetch(`${APP}${path}`, init));
++        const start = await jar.send('/auth/sso-sas/redirect');
++        const state = new URL(start.headers.get('location')!).searchParams.get('state')!;
++        const query = new URLSearchParams({ code: platform.authorize('sub-sari'), state, iss: platform.url });
++        await jar.send(`/auth/sso-sas/callback?${query}`);
++
++        expect((await jar.send('/api/me')).status).toBe(200);
++        const page = await jar.send('/api/billing/toko-sari');
++        expect(page.status, log).toBe(200);
++        expect((await page.json()).subscription.status).toBe('active');
++        const raised = await jar.send('/api/billing/toko-sari/invoices', {
++            method: 'POST',
++            headers: { origin: APP, 'content-type': 'application/json' },
++            body: JSON.stringify({ months: 3 }),
++        });
++        expect((await raised.json()).amount).toBe(450_000);
++        // A notice is verified with the platform's key, which Bun does with its own crypto.
++        const notice = await fetch(`${APP}/api/sso-sas/events`, {
++            method: 'POST',
++            headers: { 'content-type': 'application/secevent+jwt' },
++            body: await platform.eventToken('sub-sari', 'ping'),
++        });
++        expect(notice.status).toBe(202);
++    });
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/package.test.ts packages/sso-sas-nuxt/test/package.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/package.test.ts	2026-12-17 11:47:48
++++ packages/sso-sas-nuxt/test/package.test.ts	2026-12-17 15:56:28
+@@ -55,7 +55,7 @@
+         try {
+             writeFileSync(
+                 join(app, 'use.ts'),
+-                `import type { Identity, SsoAccount, SsoContext, Tenant } from 'sso-sas-nuxt';
++                `import type { Identity, Invoice, SsoAccount, SsoContext, Subscription, Tenant } from 'sso-sas-nuxt';
+ 
+ export const slugs = (identity: Identity): (string | null)[] => identity.tenants.map((tenant: Tenant) => tenant.slug);
+ // @ts-expect-error: an id is text, so an \`any\` would let this pass and fail here.
+@@ -68,6 +68,11 @@
+ export const owns = (sso: SsoContext, tenant: string): boolean => sso.isAdmin(tenant) && sso.userId.length > 0;
+ // @ts-expect-error: can() takes a tenant and a permission.
+ export const vague = (sso: SsoContext) => sso.can('toko');
++
++export const second = (identity: Identity): boolean => identity.twoFactor;
++export const settled = (invoice: Invoice): number | null => invoice.paidAt;
++// @ts-expect-error: not a status the platform has, so an \`any\` would let this pass and fail here.
++export const paused: Subscription['status'] = 'paused';
+ `,
+             );
+             const check = spawnSync(
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/sign-in.test.ts packages/sso-sas-nuxt/test/sign-in.test.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/test/sign-in.test.ts	2026-12-17 11:50:33
++++ packages/sso-sas-nuxt/test/sign-in.test.ts	2026-12-17 15:51:12
+@@ -24,6 +24,16 @@
+ }
+ 
+ describe('sign-in', () => {
++    it('tells the application whether the account has two-step verification', async () => {
++        await w.signIn();
++        expect(w.users.get('sub-sari')?.twoFactor).toBe(false);
++
++        w.platform.twoFactor('sub-sari');
++        await w.signIn();
++
++        expect(w.users.get('sub-sari')?.twoFactor).toBe(true);
++    });
++
+     it('sends people to the platform with PKCE and state', async () => {
+         const { url } = await w.sso.beginSignIn();
+         const to = new URL(url);
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices/[number]/check.post.ts packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices/[number]/check.post.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices/[number]/check.post.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices/[number]/check.post.ts	2026-12-17 15:53:55
+@@ -0,0 +1,5 @@
++export default defineEventHandler(async (event) => {
++    const { tenant, number } = getRouterParams(event);
++
++    return useSsoBilling(event).check(tenant!, number!);
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices/[number]/pay.post.ts packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices/[number]/pay.post.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices/[number]/pay.post.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices/[number]/pay.post.ts	2026-12-17 15:53:55
+@@ -0,0 +1,5 @@
++export default defineEventHandler(async (event) => {
++    const { tenant, number } = getRouterParams(event);
++
++    return { url: await useSsoBilling(event).pay(tenant!, number!, '/tagihan') };
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices.post.ts packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices.post.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant]/invoices.post.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/playground/server/api/billing/[tenant]/invoices.post.ts	2026-12-17 15:53:55
+@@ -0,0 +1,5 @@
++export default defineEventHandler(async (event) => {
++    const { months } = await readBody(event);
++
++    return useSsoBilling(event).createInvoice(getRouterParam(event, 'tenant')!, months);
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant].get.ts packages/sso-sas-nuxt/playground/server/api/billing/[tenant].get.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/billing/[tenant].get.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/playground/server/api/billing/[tenant].get.ts	2026-12-17 15:53:55
+@@ -0,0 +1,6 @@
++export default defineEventHandler(async (event) => {
++    const billing = useSsoBilling(event);
++    const tenant = getRouterParam(event, 'tenant')!;
++
++    return { subscription: await billing.subscription(tenant), invoices: await billing.invoices(tenant) };
++});
+diff -ruN -x .nuxt -x .output -x .data -x node_modules .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/subscription/[tenant].get.ts packages/sso-sas-nuxt/playground/server/api/subscription/[tenant].get.ts
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/playground/server/api/subscription/[tenant].get.ts	1970-01-01 07:00:00
++++ packages/sso-sas-nuxt/playground/server/api/subscription/[tenant].get.ts	2026-12-17 15:53:56
+@@ -0,0 +1,2 @@
++// For the tests only: it checks nobody, as a background job would not.
++export default defineEventHandler((event) => getSsoSubscription(getRouterParam(event, 'tenant')!));
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/package.json	2026-12-17 13:09:03
++++ packages/sso-sas-nuxt/package.json	2026-12-17 15:56:28
+@@ -1,6 +1,6 @@
+ {
+     "name": "sso-sas-nuxt",
+-    "version": "0.1.0",
++    "version": "0.2.0",
+     "description": "Single sign-on against a SAS platform for Nuxt applications.",
+     "license": "MIT",
+     "type": "module",
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/README.md	2026-12-17 13:09:03
++++ packages/sso-sas-nuxt/README.md	2026-12-17 15:55:55
+@@ -1,8 +1,8 @@
+ # sso-sas-nuxt
+ 
+-Masuk lewat platform SSO ini dari aplikasi **Nuxt**. Perilakunya sama dengan paket `sso-sas` untuk Laravel for Rust: masuk dan keluar (OpenID Connect, PKCE), akses diperiksa ulang paling lama tiap 60 detik, tenant dan izin siap dipakai, serta logout serentak dan perubahan akun dari platform.
++Masuk lewat platform SSO ini dari aplikasi **Nuxt**. Perilakunya sama dengan paket `sso-sas` untuk Laravel for Rust: masuk dan keluar (OpenID Connect, PKCE), akses diperiksa ulang paling lama tiap 60 detik, tenant dan izin siap dipakai, serta logout serentak dan perubahan akun dari platform. Aplikasi juga bisa [menampilkan dan membayar tagihannya](#tagihan).
+ 
+-Syarat: Nuxt 4.7 ke atas dengan server yang berjalan (bukan `nuxt generate`), dan Node `^22.18`, `^24.11`, atau `>=26`.
++Syarat: Nuxt 4.7 ke atas dengan server yang berjalan (bukan `nuxt generate`), dan Node `^22.18`, `^24.11`, atau `>=26`. Server hasil build dengan `NITRO_PRESET=bun` juga didukung.
+ 
+ ## 1. Daftarkan aplikasi
+ 
+@@ -98,12 +98,16 @@
+ 
+ | | |
+ |---|---|
+-| `requireSso(event)` | `sub`, `userId`, `name`, `email`, `emailVerified`, `tenants`, `tenant(id)`, `isMember(id)`, `isAdmin(id)`, `can(id, izin)` |
++| `requireSso(event)` | `sub`, `userId`, `name`, `email`, `emailVerified`, `twoFactor`, `tenants`, `tenant(id)`, `isMember(id)`, `isAdmin(id)`, `can(id, izin)` |
+ | `getSso(event)` | Sama, tetapi `null` alih-alih menolak. Masih melempar **503** bila platform (atau Redis) tidak bisa ditanya |
+ | `getSsoAccessToken(event)` | Token untuk memanggil platform, diperbarui lebih dulu bila hampir habis. **Jangan dikirim ke browser** |
+ 
+ `role` pada tenant (`owner`, `admin`, `member`) adalah peran di console platform, bukan hak di aplikasi Anda. Untuk itu pakai `isAdmin` dan `can`.
+ 
++`twoFactor` (juga pada `identity` di `sync`) berarti akun itu memakai verifikasi dua langkah. Semua cara masuk di platform meminta kodenya bila aktif, jadi untuk tindakan yang mewajibkannya cukup periksa `sso.twoFactor`.
++
++**Bila klien punya halaman tagihan, periksa `can(tenant, '<kode>.access')`, bukan hanya `isMember`.** Owner yang langganannya lewat masa tenggang tetap bisa masuk untuk membayar: `isMember` dan `isAdmin` masih `true`, tetapi izinnya hanya `<kode>.billing`.
++
+ **CSRF.** Untuk `POST`, `PUT`, `PATCH`, dan `DELETE`, `requireSso` menjawab 403 kecuali permintaan datang dari aplikasi ini sendiri. Handler yang memang harus menerima asal lain menulis `requireSso(event, { crossOrigin: true })`. Handler yang tidak memakai fungsi-fungsi di atas tidak dilindungi.
+ 
+ ## 6. Halaman
+@@ -123,6 +127,50 @@
+ 
+ `useSso()` memberi `loggedIn`, `user`, `tenants`, `loaded`, `error`, `login(returnTo?)`, `logout()`, dan `refresh()`. `returnTo` adalah jalur di dalam aplikasi **tanpa** `app.baseURL`: untuk halaman di `/portal/laporan`, tulis `login('/laporan')`. Bila platform menolak (misalnya orang itu belum diberi akses), ia kembali ke `SSO_SAS_LOGOUT_REDIRECT?sso_error=<kode>`, terbaca di `error`.
+ 
++## Tagihan
++
++Untuk klien yang ditandai "punya halaman tagihan" di platform. Uang dan tagihan tetap di platform; aplikasi menampilkan dan membuka pembayarannya.
++
++```ts
++// server/api/billing/[tenant].get.ts
++export default defineEventHandler(async (event) => {
++    const billing = useSsoBilling(event)
++    const tenant = getRouterParam(event, 'tenant')!
++
++    return { subscription: await billing.subscription(tenant), invoices: await billing.invoices(tenant) }
++})
++
++// server/api/billing/[tenant]/invoices/[number]/pay.post.ts
++export default defineEventHandler(async (event) => {
++    const { tenant, number } = getRouterParams(event)
++
++    return { url: await useSsoBilling(event).pay(tenant!, number!, '/tagihan') }
++})
++```
++
++| `useSsoBilling(event)` | |
++|---|---|
++| `subscription(tenant)` | `status` (`free`, `active`, `grace`, `lapsed`), `endsAt`, `graceEndsAt`, `monthlyAmount`, `quota` |
++| `invoices(tenant)` | 24 tagihan terbaru aplikasi ini |
++| `createInvoice(tenant, months)` | Perpanjangan 1, 3, 6, atau 12 bulan |
++| `pay(tenant, number, returnTo)` | Alamat halaman bayar; `returnTo` jalur di aplikasi Anda |
++| `check(tenant, number)` | Tanya ulang ke penyedia pembayaran |
++
++Waktu dalam detik Unix, jumlah dalam rupiah. Semuanya butuh orang yang masuk (401) dan permintaan dari aplikasi ini sendiri (403). Izin membayar diputuskan platform: galatnya membawa `data.code` (misalnya `actor_not_allowed`) dan `data.fields` untuk isian yang ditolak. `subscription` menjawab 404 untuk organisasi yang bukan milik orang itu.
++
++Kembalinya orang dari halaman bayar bukan bukti lunas: panggil `check`, lalu baca `subscription` lagi.
++
++**Di luar permintaan** (pekerjaan latar, widget), pakai `getSsoSubscription(tenant)`. Ia **tidak memeriksa siapa pun**, jadi jangan beri nomor organisasi yang disebut pengunjung. Simpan salinannya di aplikasi (segarkan misalnya tiap 5 menit) dan jangan bertanya pada tiap permintaan: platform membatasi 600 bacaan per menit per klien. Proses di luar Nuxt memakai intinya:
++
++```ts
++import { createSso, loadConfig, memoryStore } from 'sso-sas-nuxt/core'
++
++const sso = createSso({ config: loadConfig(process.env), store: memoryStore(), account: () => undefined })
++const subscription = await sso.billing.subscription(tenant)
++```
++
++`quota.credits` adalah jatah untuk jendela `startsAt`–`endsAt`; saat jendelanya berganti, pemakaian mulai dari nol. Menghitung pemakaian adalah tugas aplikasi Anda.
++
+ ## Rute yang ditambahkan
+ 
+ | Metode | Alamat |
+@@ -166,12 +214,13 @@
+ 
+ | | |
+ |---|---|
+-| `person`, `grant`, `rename`, `suspend` | Atur orang di platform |
++| `person`, `grant`, `rename`, `suspend`, `twoFactor` | Atur orang di platform |
++| `subscribe(tenant, isian)`, `settle(nomor)` | Atur langganan / lunasi tagihan. Membuka URL dari `pay` juga melunasi |
+ | `approve(sub \| null)` / `authorize(sub)` | Setujui lewat browser / ambil kode untuk callback |
+-| `expireAccessTokens()`, `refuseRefreshTokens()`, `goDown()` | Keadaan gagal |
++| `expireAccessTokens()`, `refuseRefreshTokens()`, `goDown()`, `comeBack()` | Keadaan gagal |
+ | `logoutToken(sub)`, `eventToken(sub, nama, rincian)` | Kirim ke rute pemberitahuan |
+ | `sign`, `signWith` | Pesan yang tak akan dikirim platform |
+-| `userinfoCalls`, `refreshCalls`, `authorizeCalls`, `tokenRequests` | Apa yang diminta ke platform |
++| `userinfoCalls`, `refreshCalls`, `authorizeCalls`, `tokenRequests`, `billingRequests` | Apa yang diminta ke platform |
+ 
+ Dengan POST di tes, kirim header `origin: APP`, seperti browser.
+ 
+@@ -195,7 +244,7 @@
+ 
+ ## Server selain Nuxt
+ 
+-`sso-sas-nuxt/core` adalah intinya tanpa Nuxt, Nitro, atau h3: `createSso`, `loadConfig`, `memoryStore`, `redisStore`, dan pemeriksaan asal. Ia bekerja dengan nomor sesi; cookie dan rute ditulis oleh adaptor Anda. Ikuti `dist/runtime/server/` di dalam paket sebagai contoh: rute-rutenya sama, cookie tiap proses masuk diberi nama menurut `state`, dan `wasReplaced` diperiksa sebelum menghapus cookie sesi.
++`sso-sas-nuxt/core` adalah intinya tanpa Nuxt, Nitro, atau h3: `createSso` (termasuk `sso.billing`, yang menerima nomor sesi), `loadConfig`, `memoryStore`, `redisStore`, dan pemeriksaan asal. Ia bekerja dengan nomor sesi; cookie dan rute ditulis oleh adaptor Anda. Ikuti `dist/runtime/server/` di dalam paket sebagai contoh: rute-rutenya sama, cookie tiap proses masuk diberi nama menurut `state`, dan `wasReplaced` diperiksa sebelum menghapus cookie sesi.
+ 
+ Server tanpa Nuxt cukup `npm install sso-sas-nuxt`: Nuxt tidak ikut terpasang.
+ 
+--- .superpowers/sdd/2026-12-17-sso-sas-nuxt-billing/orig/package-lock.json	2026-12-17 13:10:11
++++ packages/sso-sas-nuxt/package-lock.json	2026-12-17 15:56:54
+@@ -1,12 +1,12 @@
+ {
+     "name": "sso-sas-nuxt",
+-    "version": "0.1.0",
++    "version": "0.2.0",
+     "lockfileVersion": 3,
+     "requires": true,
+     "packages": {
+         "": {
+             "name": "sso-sas-nuxt",
+-            "version": "0.1.0",
++            "version": "0.2.0",
+             "license": "MIT",
+             "dependencies": {
+                 "@nuxt/kit": "^4.7.1",

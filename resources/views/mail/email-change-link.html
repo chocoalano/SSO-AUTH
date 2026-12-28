@@ -1,0 +1,12 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Konfirmasi email baru</h1>
+    <p>Halo {{ name }},</p>
+    <p>Akun {{ app_name }} Anda akan memakai alamat ini untuk masuk setelah Anda mengonfirmasinya.</p>
+
+    {{ button("Pakai email ini", url, "Tautan berlaku 60 menit") }}
+
+    <p>Bukan Anda yang meminta? Abaikan email ini. Tidak ada yang berubah.</p>
+{% endblock %}

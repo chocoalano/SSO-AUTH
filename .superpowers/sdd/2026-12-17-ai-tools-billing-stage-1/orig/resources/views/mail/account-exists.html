@@ -1,0 +1,12 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Anda sudah punya akun</h1>
+    <p>Halo {{ name }},</p>
+    <p>Seseorang baru saja mencoba mendaftar dengan alamat email ini. Tidak ada akun baru yang dibuat.</p>
+
+    {{ button("Masuk ke " ~ app_name, url, "Lupa password? Atur ulang di " ~ reset_url) }}
+
+    <p>Bukan Anda? Abaikan email ini. Akun Anda tidak berubah.</p>
+{% endblock %}

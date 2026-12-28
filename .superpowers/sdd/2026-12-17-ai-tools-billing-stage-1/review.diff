@@ -1,0 +1,2639 @@
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/applications.rs src/actions/applications.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/applications.rs	2026-12-13 13:16:56
++++ src/actions/applications.rs	2026-12-17 14:35:48
+@@ -7,7 +7,7 @@
+ use laravel::time::{Dates, ToSpan};
+ use serde_json::{Value, json};
+ 
+-use crate::actions::{access, oauth, oidc, tenants};
++use crate::actions::{oauth, oidc, tenants};
+ use crate::jobs::{Notice, NotifyApplication};
+ use crate::models::{
+     Membership, NotificationDelivery, OauthClient, OauthConnection, OauthToken, Tenant, TenantApplication, User,
+@@ -214,9 +214,6 @@
+ 
+ /// The tenants that let the person open this application now.
+ async fn access_of(client: &OauthClient, subject: &str) -> laravel::Result<Vec<Value>> {
+-    let Some(code) = &client.app_code else {
+-        return Ok(Vec::new());
+-    };
+     let Ok(public_id) = subject.parse::<Uuid>() else {
+         return Ok(Vec::new());
+     };
+@@ -224,12 +221,10 @@
+         return Ok(Vec::new());
+     };
+ 
+-    Ok(tenants::granting(user.id, code)
++    Ok(tenants::granting_to(client, user.id)
+         .await?
+         .into_iter()
+-        .map(|(tenant, role, permissions)| {
+-            json!({ "id": tenant.public_id, "role": role, "app_role": access::level_of(&permissions) })
+-        })
++        .map(|grant| json!({ "id": grant.tenant.public_id, "role": grant.role, "app_role": grant.level }))
+         .collect())
+ }
+ 
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/billing.rs src/actions/billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/billing.rs	2026-12-13 13:16:56
++++ src/actions/billing.rs	2026-12-17 14:52:22
+@@ -1,16 +1,19 @@
++use std::collections::BTreeMap;
++
+ use laravel::db::{self, col};
+ use laravel::model::{create, update};
+ use laravel::prelude::*;
+ use laravel::time::{Dates, Timestamp, ToSpan};
+ use laravel::validation::invalid;
++use serde::Serialize;
+ use serde_json::{Value, json};
+ 
+ use crate::actions::tenants;
+ use crate::config::billing::Billing;
+ use crate::midtrans;
+ use crate::models::{
+-    AppPrice, AuditEvent, BusinessApp, Invoice, InvoiceLine, InvoiceStatus, Subscription, Tenant, TenantApplication,
+-    User,
++    AppPrice, AuditEvent, BusinessApp, Invoice, InvoiceLine, InvoiceStatus, OauthClient, Subscription,
++    SubscriptionPeriod, Tenant, TenantApplication, User,
+ };
+ use crate::support::catalog::Catalog;
+ 
+@@ -20,6 +23,35 @@
+ /// Midtrans gives a payment page a day.
+ const INVOICE_HOURS: i64 = 24;
+ 
++/// How an application stands with one tenant.
++#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Standing {
++    /// Nothing is charged for it.
++    Free,
++    Active,
++    /// The paid time is over but the application is still open.
++    Grace,
++    Lapsed,
++}
++
++/// One month's allowance of a paid subscription.
++#[derive(Debug)]
++pub struct Quota {
++    pub credits: i64,
++    pub starts_at: Timestamp,
++    pub ends_at: Timestamp,
++}
++
++#[derive(Debug)]
++pub struct Status {
++    pub status: Standing,
++    pub ends_at: Option<Timestamp>,
++    pub grace_ends_at: Option<Timestamp>,
++    pub monthly_amount: Option<i64>,
++    pub quota: Option<Quota>,
++}
++
+ /// Whether anything is charged for at all.
+ pub fn enforced() -> bool {
+     laravel::config().section::<Billing>().payments_enabled
+@@ -52,9 +84,14 @@
+         .map(|(_, amount)| *amount)
+ }
+ 
++/// Sets the price and keeps whatever quota the application already had.
++pub async fn set_price(code: &str, monthly_amount: i64) -> laravel::Result<()> {
++    set_terms(code, monthly_amount, None).await
++}
++
+ /// Sets what an application costs; zero makes it free again. Tenants already using it get the grace
+ /// period to pay rather than being shut out on the spot.
+-pub async fn set_price(code: &str, monthly_amount: i64) -> laravel::Result<()> {
++pub async fn set_terms(code: &str, monthly_amount: i64, monthly_credits: Option<i64>) -> laravel::Result<()> {
+     let existing = AppPrice::first_where(AppPrice::app_code.eq(code)).await?;
+ 
+     if monthly_amount <= 0 {
+@@ -65,10 +102,16 @@
+         return Ok(());
+     }
+ 
++    let monthly_credits = monthly_credits.or(existing.as_ref().and_then(|price| price.monthly_credits));
++    if monthly_credits.is_none() && has_billing_page(code).await? {
++        invalid!(monthly_credits => "Isi kuota kredit bulanan.");
++    }
++
+     match existing {
+         Some(mut price) => {
+             update!(price {
+-                monthly_amount: monthly_amount
++                monthly_amount: monthly_amount,
++                monthly_credits: monthly_credits,
+             })
+             .await?;
+         }
+@@ -76,6 +119,7 @@
+             create!(AppPrice {
+                 app_code: code,
+                 monthly_amount: monthly_amount,
++                monthly_credits: monthly_credits,
+             })
+             .await?;
+             start_grace(code).await?;
+@@ -85,6 +129,20 @@
+     Ok(())
+ }
+ 
++async fn has_billing_page(code: &str) -> laravel::Result<bool> {
++    OauthClient::query()
++        .filter(OauthClient::app_code.eq(Some(code.to_owned())) & OauthClient::billing_page.eq(true))
++        .exists()
++        .await
++}
++
++/// Whether the application is charged for but has no quota to meter out.
++pub async fn lacks_quota(code: &str) -> laravel::Result<bool> {
++    Ok(AppPrice::first_where(AppPrice::app_code.eq(code))
++        .await?
++        .is_some_and(|price| price.monthly_credits.is_none()))
++}
++
+ async fn start_grace(code: &str) -> laravel::Result<()> {
+     let users: Vec<u64> = TenantApplication::query()
+         .filter(TenantApplication::app_code.eq(code) & TenantApplication::disabled_at.is_null())
+@@ -168,9 +226,6 @@
+ /// An invoice to install `app`, or without one to renew everything. Asking twice returns the same
+ /// unpaid invoice.
+ pub async fn invoice(tenant: &Tenant, actor: &User, app: Option<&str>, months: i64) -> laravel::Result<Invoice> {
+-    if !PERIODS.contains(&months) {
+-        invalid!(months => "Pilih 1, 3, 6, atau 12 bulan.");
+-    }
+     let apps = Catalog::load().await?;
+     let target = match app {
+         Some(code) => Some(apps.find(code).or_abort(404)?),
+@@ -180,11 +235,40 @@
+         Some(app) => owed(tenant, app).await?,
+         None => renewable(tenant).await?,
+     };
++
++    raise(tenant, actor, target.map(|app| app.code.clone()), months, lines).await
++}
++
++/// An invoice that pays one application further ahead, whether or not anything is owed yet.
++pub async fn renewal_invoice(tenant: &Tenant, actor: &User, code: &str, months: i64) -> laravel::Result<Invoice> {
++    let apps = Catalog::load().await?;
++    let app = apps.find(code).or_abort(404)?;
++    let prices = prices().await?;
++    let lines = apps
++        .plan_for(app)
++        .into_iter()
++        .filter_map(|step| Some((step.code.clone(), price_of(&prices, &step.code)?)))
++        .collect();
++
++    raise(tenant, actor, None, months, lines).await
++}
++
++/// Writes the invoice, or returns the unpaid one that already says the same. `code` is the
++/// application to switch on once it is paid.
++async fn raise(
++    tenant: &Tenant,
++    actor: &User,
++    code: Option<String>,
++    months: i64,
++    lines: Vec<(String, i64)>,
++) -> laravel::Result<Invoice> {
++    if !PERIODS.contains(&months) {
++        invalid!(months => "Pilih 1, 3, 6, atau 12 bulan.");
++    }
+     if lines.is_empty() {
+         invalid!(billing => "Tidak ada yang perlu dibayar.");
+     }
+     let amount = lines.iter().map(|(_, monthly)| monthly * months).sum::<i64>();
+-    let code = target.map(|app| app.code.clone());
+ 
+     db::transaction(async |_| {
+         lock(tenant.id).await?;
+@@ -230,10 +314,12 @@
+         .await?;
+ 
+         for (app_code, monthly_amount) in &lines {
++            let price = AppPrice::first_where(AppPrice::app_code.eq(app_code)).await?;
+             create!(InvoiceLine {
+                 invoice_id: invoice.id,
+                 app_code: app_code.clone(),
+                 monthly_amount: *monthly_amount,
++                monthly_credits: price.and_then(|price| price.monthly_credits),
+             })
+             .await?;
+         }
+@@ -252,8 +338,64 @@
+         .await
+ }
+ 
+-/// Where to send the customer to pay. Midtrans takes an order ID once, so the page is kept.
+-pub async fn payment_page(tenant: &Tenant, payer: &User, mut invoice: Invoice) -> laravel::Result<String> {
++/// The tenant's invoices that are for this application and nothing else, the latest first.
++pub async fn invoices_of(tenant_id: u64, code: &str) -> laravel::Result<Vec<(Invoice, Vec<InvoiceLine>)>> {
++    const SHOWN: usize = 24;
++
++    let invoices = Invoice::query()
++        .filter(Invoice::tenant_id.eq(tenant_id))
++        .order_by(Invoice::id.desc())
++        .get()
++        .await?;
++    let lines = InvoiceLine::query()
++        .filter(InvoiceLine::invoice_id.is_in(invoices.iter().map(|invoice| invoice.id).collect::<Vec<_>>()))
++        .order_by(InvoiceLine::id.asc())
++        .get()
++        .await?;
++    let mut lines_by_invoice: BTreeMap<u64, Vec<InvoiceLine>> = BTreeMap::new();
++    for line in lines {
++        lines_by_invoice.entry(line.invoice_id).or_default().push(line);
++    }
++
++    Ok(invoices
++        .into_iter()
++        .filter_map(|invoice| {
++            let lines = lines_by_invoice.remove(&invoice.id)?;
++            lines
++                .iter()
++                .all(|line| line.app_code == code)
++                .then_some((invoice, lines))
++        })
++        .take(SHOWN)
++        .collect())
++}
++
++/// One invoice of those `invoices_of` would list.
++pub async fn invoice_of(
++    tenant_id: u64,
++    code: &str,
++    number: &str,
++) -> laravel::Result<Option<(Invoice, Vec<InvoiceLine>)>> {
++    let query = Invoice::tenant_id.eq(tenant_id) & Invoice::number.eq(number);
++    let Some(invoice) = Invoice::first_where(query).await? else {
++        return Ok(None);
++    };
++    let lines = lines_of(&invoice).await?;
++
++    Ok(lines
++        .iter()
++        .all(|line| line.app_code == code)
++        .then_some((invoice, lines)))
++}
++
++/// Where to send the customer to pay. Midtrans takes an order ID once, so the page is kept, along
++/// with the address it sends the customer back to: `return_url`, or the console.
++pub async fn payment_page(
++    tenant: &Tenant,
++    payer: &User,
++    mut invoice: Invoice,
++    return_url: Option<&str>,
++) -> laravel::Result<String> {
+     if invoice.status != InvoiceStatus::Pending {
+         invalid!(billing => "Tagihan ini sudah tidak bisa dibayar.");
+     }
+@@ -282,14 +424,17 @@
+         "customer_details": { "first_name": payer.name, "email": payer.email },
+         "expiry": { "unit": "hours", "duration": INVOICE_HOURS },
+         "callbacks": {
+-            "finish": laravel::url::to(&format!("/t/{}/billing/invoices/{}", tenant.slug, invoice.number)),
++            "finish": return_url.map(str::to_owned).unwrap_or_else(|| {
++                laravel::url::to(&format!("/t/{}/billing/invoices/{}", tenant.slug, invoice.number))
++            }),
+         },
+     });
+ 
+     match midtrans::open_payment_page(transaction).await {
+         Ok(url) => {
+             update!(invoice {
+-                redirect_url: Some(url.clone())
++                redirect_url: Some(url.clone()),
++                return_url: return_url.map(str::to_owned),
+             })
+             .await?;
+ 
+@@ -366,7 +511,7 @@
+         .await?;
+ 
+         for line in lines_of(&invoice).await? {
+-            extend(tenant.id, &line.app_code, invoice.months).await?;
++            extend(tenant.id, &line.app_code, invoice.months, line.monthly_credits).await?;
+         }
+         AuditEvent::record_system(&tenant, "invoice_paid", invoice.number.clone()).await?;
+ 
+@@ -382,27 +527,122 @@
+ }
+ 
+ /// Adds months after whatever is already paid, or from today if that has run out.
+-async fn extend(tenant_id: u64, code: &str, months: i64) -> laravel::Result<()> {
++async fn extend(tenant_id: u64, code: &str, months: i64, monthly_credits: Option<i64>) -> laravel::Result<()> {
+     let now: Timestamp = laravel::now().timestamp();
+     let existing = subscription(tenant_id, code).await?;
+-    let from = existing.as_ref().map_or(now, |paid| paid.ends_at.max(now));
++    let running = existing.as_ref().filter(|paid| paid.ends_at > now);
++    let from = running.map_or(now, |paid| paid.ends_at);
++    let anchored_at = running.and_then(|paid| paid.anchored_at).unwrap_or(now);
+     let ends_at = from.plus(months.months());
+ 
++    create!(SubscriptionPeriod {
++        tenant_id: tenant_id,
++        app_code: code,
++        starts_at: from,
++        ends_at: ends_at,
++        monthly_credits: monthly_credits,
++    })
++    .await?;
++
+     match existing {
+         Some(mut paid) => {
+-            update!(paid { ends_at: ends_at }).await?;
++            update!(paid {
++                ends_at: ends_at,
++                anchored_at: Some(anchored_at),
++            })
++            .await?;
+         }
+         None => {
+             create!(Subscription {
+                 tenant_id: tenant_id,
+                 app_code: code,
+                 ends_at: ends_at,
++                anchored_at: Some(anchored_at),
+             })
+             .await?;
+         }
+     }
+ 
+     Ok(())
++}
++
++/// How the tenant stands with an application, and the allowance it has now.
++pub async fn status(tenant_id: u64, app: &BusinessApp) -> laravel::Result<Status> {
++    let prices = prices().await?;
++    let Some(monthly_amount) = price_of(&prices, &app.code) else {
++        return Ok(Status {
++            status: Standing::Free,
++            ends_at: None,
++            grace_ends_at: None,
++            monthly_amount: None,
++            quota: None,
++        });
++    };
++    let now: Timestamp = laravel::now().timestamp();
++    let paid = subscription(tenant_id, &app.code).await?;
++    let ends_at = paid.as_ref().map(|paid| paid.ends_at);
++    let apps = Catalog::load().await?;
++    let status = if !lapsed(tenant_id, &apps.plan_for(app)).await?.is_empty() {
++        Standing::Lapsed
++    } else if ends_at.is_some_and(|ends_at| ends_at > now) {
++        Standing::Active
++    } else {
++        Standing::Grace
++    };
++    let quota = match paid {
++        Some(paid) if status != Standing::Lapsed => quota_of(paid).await?,
++        _ => None,
++    };
++
++    Ok(Status {
++        status,
++        ends_at,
++        grace_ends_at: ends_at.map(|ends_at| ends_at.plus(GRACE_DAYS.days())),
++        monthly_amount: Some(monthly_amount),
++        quota,
++    })
++}
++
++/// The month the subscription is in, counted from its anchor so that month ends do not drift. Once
++/// the paid time is over, it stays the last one.
++async fn quota_of(paid: Subscription) -> laravel::Result<Option<Quota>> {
++    // One paid before anchors were kept counts from when it began; a grace nobody paid for has none.
++    let anchor = paid
++        .anchored_at
++        .or_else(|| (paid.ends_at > paid.created_at).then_some(paid.created_at));
++    let Some(anchor) = anchor else {
++        return Ok(None);
++    };
++    let now: Timestamp = laravel::now().timestamp();
++    let at = now.min(paid.ends_at.minus(1.second()));
++    let mut month = 0_i64;
++    while anchor.plus((month + 1).months()) <= at {
++        month += 1;
++    }
++    let starts_at = anchor.plus(month.months());
++
++    let bought = SubscriptionPeriod::query()
++        .filter(
++            SubscriptionPeriod::tenant_id.eq(paid.tenant_id)
++                & SubscriptionPeriod::app_code.eq(&paid.app_code)
++                & SubscriptionPeriod::starts_at.le(starts_at)
++                & SubscriptionPeriod::ends_at.gt(starts_at),
++        )
++        .order_by(SubscriptionPeriod::id.desc())
++        .first()
++        .await?;
++    let credits = match bought {
++        Some(period) => period.monthly_credits,
++        None => AppPrice::first_where(AppPrice::app_code.eq(&paid.app_code))
++            .await?
++            .and_then(|price| price.monthly_credits),
++    };
++
++    Ok(credits.map(|credits| Quota {
++        credits,
++        starts_at,
++        ends_at: anchor.plus((month + 1).months()).min(paid.ends_at),
++    }))
+ }
+ 
+ async fn close(invoice: &Invoice, status: InvoiceStatus) -> laravel::Result<()> {
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/oauth.rs src/actions/oauth.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/oauth.rs	2026-12-14 21:16:07
++++ src/actions/oauth.rs	2026-12-17 14:56:19
+@@ -4,10 +4,11 @@
+ use laravel::model::{create, update};
+ use laravel::prelude::*;
+ use laravel::str;
++use laravel::validation::invalid;
+ use sha2::{Digest, Sha256};
+ use url::Url;
+ 
+-use crate::actions::{applications, tenants, two_factor};
++use crate::actions::{applications, billing, tenants, two_factor};
+ use crate::jobs::Notice;
+ use crate::models::{AuditEvent, OauthClient, OauthCode, OauthToken, User};
+ use crate::support::catalog::Catalog;
+@@ -57,6 +58,7 @@
+         secret_hash: secret.as_deref().map(fingerprint),
+         redirect_uris: redirect_uris.join("\n"),
+         post_logout_redirect_uri: post_logout_redirect_uri.map(str::to_owned),
++        billing_page: false,
+     })
+     .await?;
+ 
+@@ -157,6 +159,41 @@
+     Ok(client)
+ }
+ 
++/// Lets the application show the tenant's billing itself. Its owners then keep getting in to pay
++/// after the subscription runs out, so only a client that can prove who it is may be marked.
++pub async fn set_billing_page(mut client: OauthClient, on: bool) -> laravel::Result<OauthClient> {
++    if on {
++        may_show_billing(client.app_code.as_deref(), client.secret_hash.is_some()).await?;
++    }
++    update!(client { billing_page: on }).await?;
++
++    Ok(client)
++}
++
++/// Fails unless a client like this may have a billing page: it asks the billing API with its
++/// secret, about one application that stands alone and has a quota to meter out.
++pub async fn may_show_billing(app_code: Option<&str>, confidential: bool) -> laravel::Result<()> {
++    let Some(code) = app_code else {
++        invalid!(billing_page => "Halaman tagihan hanya untuk klien yang terikat ke aplikasi katalog.");
++    };
++    if !confidential {
++        invalid!(billing_page => "Aplikasi tanpa secret tidak bisa memakai API tagihan.");
++    }
++    // ... and no prerequisites, or its renewals would be invoices shared with them.
++    if Catalog::load()
++        .await?
++        .find(code)
++        .is_some_and(|app| !app.requires.is_empty())
++    {
++        invalid!(billing_page => "Halaman tagihan hanya untuk aplikasi tanpa prasyarat.");
++    }
++    if billing::lacks_quota(code).await? {
++        invalid!(billing_page => "Isi kuota kredit bulanan pada harga aplikasinya dulu.");
++    }
++
++    Ok(())
++}
++
+ /// Everything about a client that can be changed after it was registered.
+ pub struct Settings {
+     pub name: String,
+@@ -166,11 +203,13 @@
+     pub launch_url: Option<String>,
+     pub backchannel_logout_uri: Option<String>,
+     pub events_uri: Option<String>,
++    pub billing_page: bool,
+ }
+ 
+ /// Saves addresses the caller has checked with `is_safe_redirect_uri`.
+ pub async fn update_client(mut client: OauthClient, settings: Settings) -> laravel::Result<OauthClient> {
+     let was_open_to = client.app_code.clone();
++    let showed_billing = client.billing_page;
+ 
+     update!(client {
+         name: settings.name,
+@@ -180,11 +219,13 @@
+         launch_url: settings.launch_url,
+         backchannel_logout_uri: settings.backchannel_logout_uri,
+         events_uri: settings.events_uri,
++        billing_page: settings.billing_page,
+     })
+     .await?;
+ 
+     // Restricting the client may leave people holding tokens they could no longer get.
+-    if client.app_code.is_some() && client.app_code != was_open_to {
++    // ... as may taking the billing page away, which let lapsed owners stay signed in.
++    if client.app_code.is_some() && (client.app_code != was_open_to || (showed_billing && !client.billing_page)) {
+         applications::close_lost_access().await?;
+     }
+ 
+@@ -210,7 +251,7 @@
+ /// Whether the client is open to the user: unlinked clients are, linked ones need a tenant that grants them.
+ pub async fn is_open_to(client: &OauthClient, user_id: u64) -> laravel::Result<bool> {
+     Ok(match &client.app_code {
+-        Some(code) => !tenants::granting(user_id, code).await?.is_empty(),
++        Some(_) => !tenants::granting_to(client, user_id).await?.is_empty(),
+         None => true,
+     })
+ }
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/tenants.rs src/actions/tenants.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/actions/tenants.rs	2026-12-13 13:48:27
++++ src/actions/tenants.rs	2026-12-17 14:35:48
+@@ -4,7 +4,8 @@
+ use laravel::{mail, url};
+ use serde_json::{Value, json};
+ 
+-use crate::actions::{access, app_grants, applications, billing};
++use crate::actions::access::{self, Level};
++use crate::actions::{app_grants, applications, billing};
+ use crate::jobs::ProvisionTenant;
+ use crate::mail::TenantInvitation;
+ use crate::models::{
+@@ -258,7 +259,7 @@
+ 
+         for owner in owners.into_iter().flatten() {
+             for code in &activated {
+-                access::set(tenant.id, owner, code, access::Level::Admin).await?;
++                access::set(tenant.id, owner, code, Level::Admin).await?;
+             }
+         }
+ 
+@@ -371,8 +372,34 @@
+     Ok(launcher)
+ }
+ 
++/// A tenant through which someone may open an application, and what they may do there.
++pub struct Granting {
++    pub tenant: Tenant,
++    pub role: Role,
++    /// Judged from everything they hold, so owing money does not demote anyone.
++    pub level: Level,
++    pub permissions: Vec<String>,
++}
++
+ /// The tenants through which the user may use an application, with their role and permissions in each.
+ pub async fn granting(user_id: u64, app_code: &str) -> laravel::Result<Vec<(Tenant, Role, Vec<String>)>> {
++    Ok(grants(user_id, app_code, false)
++        .await?
++        .into_iter()
++        .map(|grant| (grant.tenant, grant.role, grant.permissions))
++        .collect())
++}
++
++/// The same as one of the application's clients sees it. A client with a billing page also lets the
++/// people who run a tenant in when it owes money, to pay and for nothing else.
++pub async fn granting_to(client: &OauthClient, user_id: u64) -> laravel::Result<Vec<Granting>> {
++    match &client.app_code {
++        Some(code) => grants(user_id, code, client.billing_page).await,
++        None => Ok(Vec::new()),
++    }
++}
++
++async fn grants(user_id: u64, app_code: &str, billing_page: bool) -> laravel::Result<Vec<Granting>> {
+     let memberships = Membership::query()
+         .with(Membership::tenant)
+         .filter(Membership::user_id.eq(user_id) & Membership::status.eq(MembershipStatus::Active))
+@@ -391,19 +418,36 @@
+ 
+     let apps = Catalog::load().await?;
+     let plan = apps.find(app_code).map(|app| apps.plan_for(app)).unwrap_or_default();
++    let may_pay = format!("{}.billing", app_code.to_lowercase());
+     let mut granting = Vec::new();
+ 
+     for membership in memberships {
+-        if enabled.contains(&membership.tenant_id)
+-            && membership.tenant.status == TenantStatus::Active
+-            && billing::lapsed(membership.tenant_id, &plan).await?.is_empty()
+-        {
+-            let permissions = access::permissions(membership.tenant_id, user_id, app_code).await?;
+-
+-            if access::allows_opening(&permissions) {
+-                granting.push(((*membership.tenant).clone(), membership.role, permissions));
+-            }
++        if !enabled.contains(&membership.tenant_id) || membership.tenant.status != TenantStatus::Active {
++            continue;
+         }
++        let pays = billing_page && matches!(membership.role, Role::Owner | Role::Admin);
++        let lapsed = !billing::lapsed(membership.tenant_id, &plan).await?.is_empty();
++        if lapsed && !pays {
++            continue;
++        }
++        let mut permissions = access::permissions(membership.tenant_id, user_id, app_code).await?;
++        if !access::allows_opening(&permissions) {
++            continue;
++        }
++        let level = access::level_of(&permissions);
++        if lapsed {
++            permissions.clear();
++        }
++        if pays {
++            permissions.push(may_pay.clone());
++            permissions.sort();
++        }
++        granting.push(Granting {
++            tenant: (*membership.tenant).clone(),
++            role: membership.role,
++            level,
++            permissions,
++        });
+     }
+ 
+     Ok(granting)
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/console/billing.rs src/console/billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/console/billing.rs	2026-12-13 13:16:56
++++ src/console/billing.rs	2026-12-17 14:34:24
+@@ -6,7 +6,14 @@
+ 
+ /// Set what an application costs per month, in rupiah. Zero makes it free.
+ #[command("billing:price")]
+-async fn price(app: String, amount: i64, console: &mut Console) -> laravel::Result<()> {
++async fn price(
++    app: String,
++    amount: i64,
++    /// Monthly quota, needed by an application with a billing page.
++    #[arg(long)]
++    credits: Option<i64>,
++    console: &mut Console,
++) -> laravel::Result<()> {
+     let apps = Catalog::load().await?;
+     let Some(app) = apps.find(&app) else {
+         console.error(format!("Aplikasi `{app}` tidak dikenal."));
+@@ -14,7 +21,13 @@
+         return Err(laravel::abort(404));
+     };
+ 
+-    billing::set_price(&app.code, amount).await?;
++    if credits.is_some_and(|credits| credits < 0) {
++        console.error("Kuota tidak boleh negatif.");
++
++        return Err(laravel::abort(422));
++    }
++
++    billing::set_terms(&app.code, amount, credits).await?;
+     console.line(match amount {
+         ..=0 => format!("{} sekarang gratis.", app.code),
+         _ => format!("{}: Rp{amount} per bulan.", app.code),
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/console/sso.rs src/console/sso.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/console/sso.rs	2026-12-13 13:16:56
++++ src/console/sso.rs	2026-12-17 14:34:29
+@@ -1,7 +1,7 @@
+ use laravel::console::{Console, command};
+ use laravel::time::Dates;
+ 
+-use crate::actions::{applications, oauth, oidc};
++use crate::actions::{applications, billing, oauth, oidc};
+ use crate::models::OauthClient;
+ use crate::support::catalog::Catalog;
+ 
+@@ -31,6 +31,9 @@
+     /// Where to say that an account changed, was suspended or was deleted.
+     #[arg(long)]
+     events_url: Option<String>,
++    /// The application shows the tenant's billing itself.
++    #[arg(long, requires = "app", conflicts_with = "public")]
++    billing_page: bool,
+     console: &mut Console,
+ ) -> laravel::Result<()> {
+     // Checked first, so a mistyped code doesn't leave an unrestricted client behind...
+@@ -41,11 +44,23 @@
+ 
+         return Err(laravel::abort(404));
+     }
++    if billing_page
++        && let Some(code) = &app
++        && billing::lacks_quota(&code.to_uppercase()).await?
++    {
++        console.error("Isi kuota kredit bulanan pada harga aplikasinya dulu (billing:price --credits).");
+ 
++        return Err(laravel::abort(422));
++    }
++
+     let (mut client, secret) = oauth::register_client(&name, &redirects, logout_redirect.as_deref(), !public).await?;
+ 
+     if let Some(code) = &app {
+         client = oauth::link_to_application(client, code, launch_url.as_deref()).await?;
++    }
++
++    if billing_page {
++        client = oauth::set_billing_page(client, true).await?;
+     }
+ 
+     if backchannel_logout.is_some() || events_url.is_some() {
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_access.rs src/http/handlers/app_access.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_access.rs	2026-12-13 13:40:01
++++ src/http/handlers/app_access.rs	2026-12-17 14:42:33
+@@ -79,7 +79,7 @@
+ }
+ 
+ /// The person behind the token, if it was issued to this very client.
+-async fn actor(client: &OauthClient, token: Option<&str>) -> laravel::Result<Option<User>> {
++pub(super) async fn actor(client: &OauthClient, token: Option<&str>) -> laravel::Result<Option<User>> {
+     Ok(token_owner(token)
+         .await?
+         .filter(|(_, issued_to, _)| issued_to.id == client.id)
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_billing.rs src/http/handlers/app_billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_billing.rs	1970-01-01 07:00:00
++++ src/http/handlers/app_billing.rs	2026-12-17 14:52:23
+@@ -0,0 +1,115 @@
++//! A tenant's billing, for an application that shows it in its own pages.
++
++use laravel::prelude::*;
++use laravel::rate_limit::{self, Limit};
++use laravel::str::Uuid;
++use laravel::time::Timestamp;
++use serde_json::json;
++
++use crate::actions::{billing, tenants};
++use crate::http::handlers::app_access::{self, error};
++use crate::models::{ApplicationStatus, BusinessApp, OauthClient, Tenant, TenantApplication, TenantStatus, User};
++use crate::support::catalog::Catalog;
++
++pub async fn show(Params(tenant): Params<String>, request: Request) -> laravel::Result<Response> {
++    let (client, tenant, app) = match caller(&tenant, request.header("authorization")).await? {
++        Ok(caller) => caller,
++        Err(refusal) => return Ok(refusal),
++    };
++    rate_limit::attempt(&format!("app-billing-read:{}", client.id), Limit::per_minute(600)).await??;
++
++    let status = billing::status(tenant.id, &app).await?;
++
++    Ok(uncached(json!({
++        "status": status.status,
++        "ends_at": status.ends_at.map(seconds),
++        "grace_ends_at": status.grace_ends_at.map(seconds),
++        "monthly_amount": status.monthly_amount,
++        "quota": status.quota.map(|quota| json!({
++            "credits": quota.credits,
++            "starts_at": seconds(quota.starts_at),
++            "ends_at": seconds(quota.ends_at),
++        })),
++    })))
++}
++
++/// The client with a billing page behind the request, and the tenant it asks about. The tenant has
++/// to have the application switched on, not to have paid for it.
++pub async fn caller(
++    tenant: &str,
++    authorization: Option<&str>,
++) -> laravel::Result<Result<(OauthClient, Tenant, BusinessApp), Response>> {
++    let client = app_access::application_client(authorization).await?;
++    let Some((client, code)) = client
++        .filter(|client| client.billing_page)
++        .and_then(|client| client.app_code.clone().map(|code| (client, code)))
++    else {
++        return Ok(Err(app_access::invalid_client()));
++    };
++    let unavailable = || {
++        Ok(Err(error(
++            403,
++            "application_unavailable",
++            "Aplikasi ini tidak tersedia untuk organisasi tersebut.",
++        )))
++    };
++
++    let Ok(public_id) = tenant.parse::<Uuid>() else {
++        return unavailable();
++    };
++    let Some(tenant) = Tenant::first_where(Tenant::public_id.eq(public_id)).await? else {
++        return unavailable();
++    };
++    let switched_on = TenantApplication::query()
++        .filter(
++            TenantApplication::tenant_id.eq(tenant.id)
++                & TenantApplication::app_code.eq(&code)
++                & TenantApplication::status.eq(ApplicationStatus::Active)
++                & TenantApplication::disabled_at.is_null(),
++        )
++        .exists()
++        .await?;
++    let app = Catalog::load().await?.find(&code).cloned();
++
++    match app {
++        Some(app) if switched_on && tenant.status == TenantStatus::Active => Ok(Ok((client, tenant, app))),
++        _ => unavailable(),
++    }
++}
++
++/// The person behind the token, when they may pay the tenant's bills.
++pub async fn actor(
++    client: &OauthClient,
++    tenant: &Tenant,
++    token: Option<&str>,
++) -> laravel::Result<Result<User, Response>> {
++    let Some(user) = app_access::actor(client, token).await? else {
++        return Ok(Err(error(
++            401,
++            "invalid_actor",
++            "Sesi pengguna tidak berlaku. Masuk ulang.",
++        )));
++    };
++    let may_pay = tenants::granting_to(client, user.id)
++        .await?
++        .iter()
++        .any(|grant| grant.tenant.id == tenant.id && grant.permissions.iter().any(|name| name.ends_with(".billing")));
++
++    if !may_pay {
++        return Ok(Err(error(
++            403,
++            "actor_not_allowed",
++            "Anda tidak boleh mengurus tagihan organisasi ini.",
++        )));
++    }
++
++    Ok(Ok(user))
++}
++
++pub fn seconds(time: Timestamp) -> i64 {
++    time.as_second()
++}
++
++pub fn uncached(body: serde_json::Value) -> Response {
++    Json(body).with_header("cache-control", "no-store").into_response()
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoice_payments.rs src/http/handlers/app_invoice_payments.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoice_payments.rs	1970-01-01 07:00:00
++++ src/http/handlers/app_invoice_payments.rs	2026-12-17 14:46:53
+@@ -0,0 +1,64 @@
++//! Opens the payment page for an application's invoice.
++
++use laravel::prelude::*;
++use laravel::validation::{ValidRequest, invalid};
++use serde::Deserialize;
++use serde_json::json;
++use url::Url;
++
++use crate::actions::{billing, oauth};
++use crate::http::handlers::app_access::error;
++use crate::http::handlers::app_billing::uncached;
++use crate::http::handlers::app_invoices::payer;
++use crate::models::OauthClient;
++
++#[derive(Deserialize)]
++pub struct InvoiceRef {
++    pub tenant: String,
++    pub invoice: String,
++}
++
++#[laravel::input]
++#[validate(anyone)]
++pub struct Payment {
++    actor_token: Option<String>,
++    /// Where the payment page sends the customer back to.
++    return_url: String,
++}
++
++pub async fn store(Params(params): Params<InvoiceRef>, form: ValidRequest<Payment>) -> laravel::Result<Response> {
++    let authorization = form.request().header("authorization");
++    let asked = payer(&params.tenant, authorization, form.actor_token.as_deref()).await?;
++    let (client, tenant, app, user) = match asked {
++        Ok(asked) => asked,
++        Err(refusal) => return Ok(refusal),
++    };
++    let Some((invoice, _)) = billing::invoice_of(tenant.id, &app.code, &params.invoice).await? else {
++        return Ok(not_found());
++    };
++    if !is_the_clients_own(&client, &form.return_url) {
++        invalid!(return_url => "Alamat kembali harus berada di aplikasi Anda.");
++    }
++
++    let url = billing::payment_page(&tenant, &user, invoice, Some(&form.return_url)).await?;
++
++    Ok(uncached(json!({ "url": url })))
++}
++
++pub fn not_found() -> Response {
++    error(404, "not_found", "Tagihan tidak ditemukan.")
++}
++
++/// On the same scheme, host, and port as somewhere the client already sends people back to.
++fn is_the_clients_own(client: &OauthClient, address: &str) -> bool {
++    let Ok(url) = Url::parse(address) else {
++        return false;
++    };
++
++    oauth::is_safe_redirect_uri(address)
++        && client
++            .redirect_uris
++            .lines()
++            .filter_map(|allowed| Url::parse(allowed).ok())
++            .any(|allowed| allowed.origin() == url.origin())
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoice_status_checks.rs src/http/handlers/app_invoice_status_checks.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoice_status_checks.rs	1970-01-01 07:00:00
++++ src/http/handlers/app_invoice_status_checks.rs	2026-12-17 14:46:53
+@@ -0,0 +1,28 @@
++//! Asks the payment provider how an application's invoice stands.
++
++use laravel::prelude::*;
++use laravel::validation::ValidRequest;
++
++use crate::actions::billing;
++use crate::http::handlers::app_billing::uncached;
++use crate::http::handlers::app_invoice_payments::{InvoiceRef, not_found};
++use crate::http::handlers::app_invoices::{ByPayer, described, payer};
++
++pub async fn store(Params(params): Params<InvoiceRef>, form: ValidRequest<ByPayer>) -> laravel::Result<Response> {
++    let authorization = form.request().header("authorization");
++    let asked = payer(&params.tenant, authorization, form.actor_token.as_deref()).await?;
++    let (_, tenant, app, _) = match asked {
++        Ok(asked) => asked,
++        Err(refusal) => return Ok(refusal),
++    };
++    let Some((invoice, _)) = billing::invoice_of(tenant.id, &app.code, &params.invoice).await? else {
++        return Ok(not_found());
++    };
++
++    billing::sync(&invoice).await?;
++
++    match billing::invoice_of(tenant.id, &app.code, &params.invoice).await? {
++        Some((invoice, lines)) => Ok(uncached(described(&invoice, &lines))),
++        None => Ok(not_found()),
++    }
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoices.rs src/http/handlers/app_invoices.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/app_invoices.rs	1970-01-01 07:00:00
++++ src/http/handlers/app_invoices.rs	2026-12-17 14:46:53
+@@ -0,0 +1,85 @@
++//! The invoices of one application, asked for by the application on a payer's behalf.
++
++use laravel::prelude::*;
++use laravel::rate_limit::{self, Limit};
++use laravel::validation::ValidRequest;
++use serde_json::{Value, json};
++
++use crate::actions::billing;
++use crate::http::handlers::app_billing::{self, seconds, uncached};
++use crate::models::{BusinessApp, Invoice, InvoiceLine, OauthClient, Tenant, User};
++
++#[laravel::input]
++#[validate(anyone)]
++pub struct ByPayer {
++    pub actor_token: Option<String>,
++}
++
++#[laravel::input]
++#[validate(anyone)]
++pub struct Renewal {
++    actor_token: Option<String>,
++    months: i64,
++}
++
++pub async fn index(Params(tenant): Params<String>, form: ValidRequest<ByPayer>) -> laravel::Result<Response> {
++    let authorization = form.request().header("authorization");
++    let asked = payer(&tenant, authorization, form.actor_token.as_deref()).await?;
++    let (_, tenant, app, _) = match asked {
++        Ok(asked) => asked,
++        Err(refusal) => return Ok(refusal),
++    };
++    let invoices: Vec<Value> = billing::invoices_of(tenant.id, &app.code)
++        .await?
++        .iter()
++        .map(|(invoice, lines)| described(invoice, lines))
++        .collect();
++
++    Ok(uncached(json!({ "invoices": invoices })))
++}
++
++pub async fn store(Params(tenant): Params<String>, form: ValidRequest<Renewal>) -> laravel::Result<Response> {
++    let authorization = form.request().header("authorization");
++    let asked = payer(&tenant, authorization, form.actor_token.as_deref()).await?;
++    let (_, tenant, app, user) = match asked {
++        Ok(asked) => asked,
++        Err(refusal) => return Ok(refusal),
++    };
++    let invoice = billing::renewal_invoice(&tenant, &user, &app.code, form.months).await?;
++    let lines = billing::lines_of(&invoice).await?;
++
++    Ok(uncached(described(&invoice, &lines)).with_status(201))
++}
++
++/// The application and the person paying through it, both checked and within their limit.
++pub async fn payer(
++    tenant: &str,
++    authorization: Option<&str>,
++    actor_token: Option<&str>,
++) -> laravel::Result<Result<(OauthClient, Tenant, BusinessApp, User), Response>> {
++    let (client, tenant, app) = match app_billing::caller(tenant, authorization).await? {
++        Ok(caller) => caller,
++        Err(refusal) => return Ok(Err(refusal)),
++    };
++    rate_limit::attempt(&format!("app-billing-write:{}", client.id), Limit::per_minute(60)).await??;
++
++    Ok(match app_billing::actor(&client, &tenant, actor_token).await? {
++        Ok(user) => Ok((client, tenant, app, user)),
++        Err(refusal) => Err(refusal),
++    })
++}
++
++pub fn described(invoice: &Invoice, lines: &[InvoiceLine]) -> Value {
++    json!({
++        "number": invoice.number,
++        "status": invoice.status,
++        "months": invoice.months,
++        "amount": invoice.amount,
++        "created_at": seconds(invoice.created_at),
++        "paid_at": invoice.paid_at.map(seconds),
++        "lines": lines
++            .iter()
++            .map(|line| json!({ "app": line.app_code, "monthly_amount": line.monthly_amount }))
++            .collect::<Vec<_>>(),
++    })
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/invoice_payments.rs src/http/handlers/invoice_payments.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/invoice_payments.rs	2026-12-13 13:16:56
++++ src/http/handlers/invoice_payments.rs	2026-12-17 14:46:53
+@@ -14,5 +14,5 @@
+     user.authorize(TenantPolicy::manage, &tenant).await?;
+     let invoice = invoices::find(&tenant, &params.invoice).await?;
+ 
+-    inertia::location(billing::payment_page(&tenant, &user, invoice).await?)
++    inertia::location(billing::payment_page(&tenant, &user, invoice, None).await?)
+ }
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/mod.rs src/http/handlers/mod.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/mod.rs	2026-12-13 13:40:01
++++ src/http/handlers/mod.rs	2026-12-17 14:46:53
+@@ -6,6 +6,10 @@
+ pub mod app_access;
+ pub mod app_access_managements;
+ pub mod app_access_revocations;
++pub mod app_billing;
++pub mod app_invoice_payments;
++pub mod app_invoice_status_checks;
++pub mod app_invoices;
+ pub mod apple_callbacks;
+ pub mod audit_events;
+ pub mod billing;
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/oauth_userinfo.rs src/http/handlers/oauth_userinfo.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/oauth_userinfo.rs	2026-12-13 13:23:39
++++ src/http/handlers/oauth_userinfo.rs	2026-12-17 14:36:50
+@@ -2,7 +2,7 @@
+ use serde_json::{Value, json};
+ 
+ use crate::actions::oauth::token_owner;
+-use crate::actions::{access, oidc, tenants};
++use crate::actions::{oidc, tenants};
+ 
+ pub async fn show(request: Request) -> laravel::Result<Response> {
+     let Some((user, client, scope)) = token_owner(request.bearer_token()).await? else {
+@@ -12,19 +12,21 @@
+     let mut claims = Value::Object(oidc::claims_about(&user, scope.as_deref()));
+     // Which application the token was issued to, so one can't be passed off at another.
+     claims["aud"] = json!(client.client_id);
++    if client.app_code.is_some() {
++        // Signing in already asked for the code from anyone who has it switched on...
++        claims["two_factor"] = json!(user.has_two_factor());
+ 
+-    if let Some(code) = &client.app_code {
+-        let granting: Vec<Value> = tenants::granting(user.id, code)
++        let granting: Vec<Value> = tenants::granting_to(&client, user.id)
+             .await?
+             .into_iter()
+-            .map(|(tenant, role, permissions)| {
++            .map(|grant| {
+                 json!({
+-                    "id": tenant.public_id,
+-                    "slug": tenant.slug,
+-                    "name": tenant.name,
+-                    "role": role,
+-                    "app_role": access::level_of(&permissions),
+-                    "permissions": permissions,
++                    "id": grant.tenant.public_id,
++                    "slug": grant.tenant.slug,
++                    "name": grant.tenant.name,
++                    "role": grant.role,
++                    "app_role": grant.level,
++                    "permissions": grant.permissions,
+                 })
+             })
+             .collect();
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/application_prices.rs src/http/handlers/superadmin/application_prices.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/application_prices.rs	2026-12-13 13:16:56
++++ src/http/handlers/superadmin/application_prices.rs	2026-12-17 14:51:59
+@@ -13,7 +13,13 @@
+         max_value(1_000_000_000).message("Harga terlalu besar.")
+     )]
+     amount: i64,
++    /// AI credits a month; left out, the application keeps the quota it had.
+     #[validate(
++        min_value(0).message("Kuota tidak boleh negatif."),
++        max_value(1_000_000_000).message("Kuota terlalu besar.")
++    )]
++    monthly_credits: Option<i64>,
++    #[validate(
+         required.message("Tulis alasannya."),
+         min_length(5).message("Alasan paling sedikit :min karakter."),
+         max_length(255).message("Alasan paling banyak :max karakter.")
+@@ -27,7 +33,7 @@
+     Valid(price): Valid<Price>,
+ ) -> laravel::Result<Redirect> {
+     let app = find(&params.app).await?;
+-    billing::set_price(&app.code, price.amount).await?;
++    billing::set_terms(&app.code, price.amount, price.monthly_credits).await?;
+     let target = format!("{}: Rp{} per bulan", app.code, price.amount);
+     AuditEvent::record_admin(&admin, None, "admin_application_priced", target, &price.reason).await?;
+ 
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/applications.rs src/http/handlers/superadmin/applications.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/applications.rs	2026-12-13 13:16:56
++++ src/http/handlers/superadmin/applications.rs	2026-12-17 14:51:59
+@@ -69,6 +69,7 @@
+                 .filter(|other| other.requires.contains(&app.code))
+                 .map(|other| other.code.as_str())
+                 .collect();
++            let price = prices.iter().find(|price| price.app_code == app.code);
+ 
+             json!({
+                 "code": app.code,
+@@ -78,7 +79,8 @@
+                 "requires": app.requires,
+                 "dependents": dependents,
+                 "retired": app.is_retired(),
+-                "price": prices.iter().find(|price| price.app_code == app.code).map(|price| price.monthly_amount),
++                "price": price.map(|price| price.monthly_amount),
++                "credits": price.and_then(|price| price.monthly_credits),
+                 "tenants": using.get(&app.code).copied().unwrap_or_default(),
+                 "clients": clients.get(&app.code).copied().unwrap_or_default(),
+             })
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/billing.rs src/http/handlers/superadmin/billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/billing.rs	2026-12-13 13:16:56
++++ src/http/handlers/superadmin/billing.rs	2026-12-17 14:53:26
+@@ -35,6 +35,36 @@
+         .await
+ }
+ 
++#[derive(db::FromRow, Serialize)]
++pub struct AppMonthTotal {
++    pub month: String,
++    pub app: String,
++    pub amount: i64,
++}
++
++/// The same year of paid invoices, split by the application each line charged for. Newest first.
++async fn revenue_per_app() -> laravel::Result<Vec<AppMonthTotal>> {
++    db::table("invoice_lines as line")
++        .join("invoices as invoice", col("invoice.id").eq(col("line.invoice_id")))
++        .select((
++            db::raw!("to_char(invoice.paid_at + interval '7 hours', 'YYYY-MM')").alias("month"),
++            col("line.app_code").alias("app"),
++            db::raw!("coalesce(sum(line.monthly_amount * invoice.months), 0)::bigint").alias("amount"),
++        ))
++        .filter(
++            col("invoice.status").eq("paid")
++                & col("invoice.paid_at").ge((laravel::now().minus(366_i64.days())).timestamp()),
++        )
++        .group_by([
++            db::raw!("to_char(invoice.paid_at + interval '7 hours', 'YYYY-MM')"),
++            db::raw!("line.app_code"),
++        ])
++        .order_by(col("month").desc())
++        .order_by(col("app"))
++        .get::<AppMonthTotal>()
++        .await
++}
++
+ pub async fn index(
+     Authenticated(admin): Authenticated<User>,
+     session: Session,
+@@ -95,6 +125,7 @@
+             canPay => billing::can_pay(),
+             invoices => invoices,
+             revenue => revenue_per_month().await?,
++            revenueByApp => revenue_per_app().await?,
+             stats => json!({
+                 "paid": paid,
+                 "pending": waiting.len(),
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/clients.rs src/http/handlers/superadmin/clients.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/http/handlers/superadmin/clients.rs	2026-12-14 21:16:07
++++ src/http/handlers/superadmin/clients.rs	2026-12-17 14:51:59
+@@ -30,6 +30,7 @@
+     launch_url: Option<String>,
+     backchannel_logout_uri: Option<String>,
+     events_uri: Option<String>,
++    billing_page: Option<bool>,
+     #[validate(
+         required.message("Tulis alasannya."),
+         min_length(5).message("Alasan paling sedikit :min karakter."),
+@@ -98,6 +99,10 @@
+             },
+             None => None,
+         };
++        let billing_page = self.billing_page.unwrap_or(false);
++        if billing_page {
++            oauth::may_show_billing(app_code.as_deref(), confidential).await?;
++        }
+ 
+         Ok(oauth::Settings {
+             name: self.name.clone(),
+@@ -108,6 +113,7 @@
+             app_code,
+             backchannel_logout_uri,
+             events_uri,
++            billing_page,
+         })
+     }
+ }
+@@ -269,6 +275,7 @@
+                 "launchUrl": client.launch_url,
+                 "backchannelLogoutUri": client.backchannel_logout_uri,
+                 "eventsUri": client.events_uri,
++                "billingPage": client.billing_page,
+                 "disabledAt": client.disabled_at,
+                 "createdAt": client.created_at,
+                 "secretRotatedAt": client.secret_rotated_at,
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/billing.rs src/models/billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/billing.rs	2026-12-13 13:16:56
++++ src/models/billing.rs	2026-12-17 14:34:09
+@@ -9,6 +9,8 @@
+     pub id: u64,
+     pub app_code: String,
+     pub monthly_amount: i64,
++    /// Usage an application may meter out each month; only applications with a billing page need it.
++    pub monthly_credits: Option<i64>,
+     pub created_at: Timestamp,
+     pub updated_at: Timestamp,
+ }
+@@ -20,11 +22,25 @@
+     pub tenant_id: u64,
+     pub app_code: String,
+     pub ends_at: Timestamp,
++    pub anchored_at: Option<Timestamp>,
+     pub created_at: Timestamp,
+     pub updated_at: Timestamp,
+ }
+ 
++/// One paid stretch, with the quota that was bought for it.
+ #[model]
++pub struct SubscriptionPeriod {
++    pub id: u64,
++    pub tenant_id: u64,
++    pub app_code: String,
++    pub starts_at: Timestamp,
++    pub ends_at: Timestamp,
++    pub monthly_credits: Option<i64>,
++    pub created_at: Timestamp,
++    pub updated_at: Timestamp,
++}
++
++#[model]
+ pub struct Invoice {
+     pub id: u64,
+     pub tenant_id: u64,
+@@ -35,6 +51,8 @@
+     pub months: i64,
+     pub amount: i64,
+     pub redirect_url: Option<String>,
++    /// Where the payment page sends the customer back to, when an application opened it.
++    pub return_url: Option<String>,
+     pub payment_type: Option<String>,
+     pub paid_at: Option<Timestamp>,
+     pub created_at: Timestamp,
+@@ -47,6 +65,7 @@
+     pub invoice_id: u64,
+     pub app_code: String,
+     pub monthly_amount: i64,
++    pub monthly_credits: Option<i64>,
+     pub created_at: Timestamp,
+     pub updated_at: Timestamp,
+ }
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/mod.rs src/models/mod.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/mod.rs	2026-12-13 13:16:56
++++ src/models/mod.rs	2026-12-17 14:34:24
+@@ -13,7 +13,7 @@
+ 
+ pub use app_access::{AppAccessGrant, GrantKind};
+ pub use audit_event::AuditEvent;
+-pub use billing::{AppPrice, Invoice, InvoiceLine, InvoiceStatus, Subscription};
++pub use billing::{AppPrice, Invoice, InvoiceLine, InvoiceStatus, Subscription, SubscriptionPeriod};
+ pub use business_app::{BusinessApp, Group};
+ pub use company::{Branch, Company};
+ pub use notification_delivery::NotificationDelivery;
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/oauth.rs src/models/oauth.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/models/oauth.rs	2026-12-13 13:16:56
++++ src/models/oauth.rs	2026-12-17 14:34:09
+@@ -27,6 +27,8 @@
+     pub backchannel_logout_uri: Option<String>,
+     /// Where to say the account changed, was suspended or was deleted.
+     pub events_uri: Option<String>,
++    /// The application shows the tenant's billing itself, so its owners can still get in to pay.
++    pub billing_page: bool,
+     pub created_at: Timestamp,
+     pub updated_at: Timestamp,
+ }
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/routes/api.rs src/routes/api.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/src/routes/api.rs	2026-12-13 13:40:02
++++ src/routes/api.rs	2026-12-17 14:52:23
+@@ -3,7 +3,8 @@
+ use serde_json::json;
+ 
+ use crate::http::handlers::{
+-    app_access, app_access_revocations, apple_callbacks, midtrans_notifications, oauth_tokens, oauth_userinfo,
++    app_access, app_access_revocations, app_billing, app_invoice_payments, app_invoice_status_checks, app_invoices,
++    apple_callbacks, midtrans_notifications, oauth_tokens, oauth_userinfo,
+ };
+ 
+ pub fn routes(route: &mut Router) {
+@@ -21,6 +22,18 @@
+     route.post(
+         "/tenants/{tenant}/app-access/revocations",
+         app_access_revocations::store,
++    );
++    // An application's own billing pages; limited per client in the handlers.
++    route.get("/tenants/{tenant}/subscription", app_billing::show);
++    route.post("/tenants/{tenant}/invoices/list", app_invoices::index);
++    route.post("/tenants/{tenant}/invoices", app_invoices::store);
++    route.post(
++        "/tenants/{tenant}/invoices/{invoice}/payment",
++        app_invoice_payments::store,
++    );
++    route.post(
++        "/tenants/{tenant}/invoices/{invoice}/status",
++        app_invoice_status_checks::store,
+     );
+     route.get("/oauth/userinfo", oauth_userinfo::show);
+     route.post("/oauth/userinfo", oauth_userinfo::show);
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/tests/in_app_billing.rs tests/in_app_billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/tests/in_app_billing.rs	1970-01-01 07:00:00
++++ tests/in_app_billing.rs	2026-12-17 14:56:04
+@@ -0,0 +1,862 @@
++use app::actions::access::{self, Level};
++use app::actions::billing::Standing;
++use app::actions::{applications, billing, catalog, oauth, tenants};
++use app::models::{Group, Invoice, OauthClient, OauthToken, Role, Tenant, User};
++use app::support::catalog::Catalog;
++use base64::Engine;
++use base64::engine::general_purpose::STANDARD;
++use laravel::http::client;
++use laravel::model::update;
++use laravel::testing::TestResponse;
++use laravel::testing::prelude::*;
++use laravel::time::{Dates, Timestamp, ToSpan};
++
++const CALLBACK: &str = "http://localhost:4001/callback";
++
++fn charging() -> Application {
++    app::testing::configure()
++        .with_env("BILLING_PAYMENTS_ENABLED", "true")
++        .with_env("PAYMENT_PROVIDER", "midtrans")
++        .with_env("MIDTRANS_SERVER_KEY", "SB-Mid-server-test")
++        .with_env("MIDTRANS_MERCHANT", "G123456789")
++        .create()
++}
++
++/// AITOOLS in the catalogue, switched on by a tenant, with a confidential client that has a billing page.
++struct Aitools {
++    tenant: Tenant,
++    owner: User,
++    client: OauthClient,
++    basic: String,
++}
++
++async fn offer_aitools() -> laravel::Result<()> {
++    catalog::add(
++        "AITOOLS",
++        catalog::Details {
++            area: "AI Tools".to_owned(),
++            summary: "Asisten AI".to_owned(),
++            group: Group::Operasional,
++            requires: Vec::new(),
++        },
++    )
++    .await?;
++
++    Ok(())
++}
++
++/// A confidential client of AITOOLS without a billing page, and its `Basic` credentials.
++async fn plain_client() -> laravel::Result<(OauthClient, String)> {
++    let (client, secret) = oauth::register_client("AI Tools", &[CALLBACK.to_owned()], None, true).await?;
++    let client = oauth::link_to_application(client, "AITOOLS", None).await?;
++    let credentials = format!("{}:{}", client.client_id, secret.expect("a secret"));
++
++    Ok((client, format!("Basic {}", STANDARD.encode(credentials))))
++}
++
++async fn aitools() -> laravel::Result<Aitools> {
++    offer_aitools().await?;
++    let owner = User::factory().create().await?;
++    let tenant = tenants::create(&owner, "PT Maju Jaya", "maju-jaya").await?;
++    tenants::activate(&tenant, "AITOOLS").await?;
++    let (client, basic) = plain_client().await?;
++    let client = oauth::set_billing_page(client, true).await?;
++
++    Ok(Aitools {
++        tenant,
++        owner,
++        client,
++        basic,
++    })
++}
++
++#[laravel::test(app = charging)]
++async fn a_price_for_an_app_with_a_billing_page_needs_a_quota(app: Application) -> laravel::Result<()> {
++    aitools().await?;
++
++    assert!(billing::set_terms("AITOOLS", 150_000, None).await.is_err());
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    // A new price keeps the quota it already had.
++    billing::set_terms("AITOOLS", 175_000, None).await?;
++
++    app.assert_database_has(
++        "app_prices",
++        json!({ "app_code": "AITOOLS", "monthly_amount": 175_000, "monthly_credits": 10_000 }),
++    )
++    .await;
++    // An application without a billing page needs no quota.
++    billing::set_price("HRMS", 100_000).await?;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_billing_page_cannot_be_marked_on_a_client_that_cannot_hold_one(_app: Application) -> laravel::Result<()> {
++    offer_aitools().await?;
++    let (public, _) = oauth::register_client("SPA", &[CALLBACK.to_owned()], None, false).await?;
++    let public = oauth::link_to_application(public, "AITOOLS", None).await?;
++    let (unlinked, _) = oauth::register_client("Wiki", &[CALLBACK.to_owned()], None, true).await?;
++    let (plain, _) = plain_client().await?;
++
++    assert!(!plain.billing_page);
++    assert!(oauth::set_billing_page(public, true).await.is_err());
++    assert!(oauth::set_billing_page(unlinked, true).await.is_err());
++    billing::set_price("AITOOLS", 150_000).await?;
++    assert!(oauth::set_billing_page(plain.clone(), true).await.is_err());
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    assert!(oauth::set_billing_page(plain, true).await?.billing_page);
++
++    Ok(())
++}
++
++/// Its renewal would bill the prerequisites too, and an application may only pay invoices that are
++/// its own alone.
++#[laravel::test(app = charging)]
++async fn a_billing_page_is_refused_for_an_application_with_prerequisites(_app: Application) -> laravel::Result<()> {
++    catalog::add(
++        "BOTS",
++        catalog::Details {
++            area: "Bot".to_owned(),
++            summary: "Bot percakapan".to_owned(),
++            group: Group::Operasional,
++            requires: vec!["HRMS".to_owned()],
++        },
++    )
++    .await?;
++    let (client, _) = oauth::register_client("Bots", &[CALLBACK.to_owned()], None, true).await?;
++    let client = oauth::link_to_application(client, "BOTS", None).await?;
++
++    assert!(oauth::set_billing_page(client, true).await.is_err());
++
++    Ok(())
++}
++
++/// Someone invited into the tenant, holding this level of the application there.
++async fn person(a: &Aitools, role: Role, level: Level) -> laravel::Result<User> {
++    let user = User::factory().create().await?;
++    tenants::accept(tenants::invite(&a.tenant, &user.email, role).await?, &user).await?;
++    access::set(a.tenant.id, user.id, "AITOOLS", level).await?;
++
++    Ok(user)
++}
++
++/// Priced, and the grace period that starts with it already over.
++async fn lapse(app: &Application) -> laravel::Result<()> {
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    app.travel(8.days());
++
++    Ok(())
++}
++
++async fn userinfo(app: &Application, client: &OauthClient, user: &User) -> laravel::Result<TestResponse> {
++    let token = oauth::issue_tokens(client.id, user.id).await?.access_token;
++
++    Ok(app
++        .get("/api/oauth/userinfo")
++        .header("authorization", format!("Bearer {token}"))
++        .await)
++}
++
++#[laravel::test(app = charging)]
++async fn paid_up_owners_may_pay_and_members_may_not(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let member = person(&a, Role::Member, Level::User).await?;
++
++    userinfo(&app, &a.client, &a.owner).await?.assert_ok().assert_json_path(
++        "tenants.0.permissions",
++        json!(["aitools.access", "aitools.billing", "aitools.manage"]),
++    );
++    userinfo(&app, &a.client, &member)
++        .await?
++        .assert_ok()
++        .assert_json_path("tenants.0.permissions", json!(["aitools.access"]));
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn after_the_grace_period_only_an_owner_gets_in_and_only_to_pay(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let member = person(&a, Role::Member, Level::User).await?;
++    lapse(&app).await?;
++
++    userinfo(&app, &a.client, &a.owner)
++        .await?
++        .assert_ok()
++        .assert_json_path("tenants.0.permissions", json!(["aitools.billing"]))
++        // What they are does not change with what they owe.
++        .assert_json_path("tenants.0.app_role", "admin");
++    userinfo(&app, &a.client, &member)
++        .await?
++        .assert_status(401)
++        .assert_json_path("error", "invalid_token");
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn an_app_without_a_billing_page_closes_to_everyone(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let (plain, _) = plain_client().await?;
++    lapse(&app).await?;
++
++    assert!(!oauth::is_open_to(&plain, a.owner.id).await?);
++    assert!(oauth::is_open_to(&a.client, a.owner.id).await?);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn the_scheduled_close_keeps_the_owner_signed_in(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let member = person(&a, Role::Member, Level::User).await?;
++    oauth::issue_tokens(a.client.id, a.owner.id).await?;
++    oauth::issue_tokens(a.client.id, member.id).await?;
++    lapse(&app).await?;
++
++    applications::close_lost_access().await?;
++
++    let open = async |user: &User| {
++        OauthToken::query()
++            .filter(OauthToken::user_id.eq(user.id) & OauthToken::revoked_at.is_null())
++            .count()
++            .await
++    };
++    assert_eq!(open(&a.owner).await?, 1);
++    assert_eq!(open(&member).await?, 0);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn userinfo_says_whether_the_account_has_two_step_verification(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++
++    userinfo(&app, &a.client, &a.owner)
++        .await?
++        .assert_json_path("two_factor", false);
++
++    let mut owner = User::find_or_fail(a.owner.id).await?;
++    update!(owner {
++        two_factor_confirmed_at: laravel::now()
++    })
++    .await?;
++
++    userinfo(&app, &a.client, &owner)
++        .await?
++        .assert_json_path("two_factor", true);
++
++    Ok(())
++}
++
++async fn midtrans_says(invoice: &Invoice, transaction_status: &str) -> client::HttpFake {
++    client::fake().with(
++        "api.sandbox.midtrans.com/v2/*/status",
++        json!({
++            "status_code": "200",
++            "order_id": invoice.number,
++            "merchant_id": "G123456789",
++            "gross_amount": format!("{}.00", invoice.amount),
++            "transaction_status": transaction_status,
++            "fraud_status": "accept",
++            "payment_type": "bank_transfer",
++        }),
++    )
++}
++
++async fn notify(app: &Application, invoice: &Invoice) {
++    app.post("/api/payments/midtrans/notification")
++        .json(json!({ "order_id": invoice.number, "transaction_status": "settlement" }))
++        .await
++        .assert_ok();
++}
++
++async fn paid(app: &Application, a: &Aitools, months: i64) -> laravel::Result<()> {
++    let invoice = billing::renewal_invoice(&a.tenant, &a.owner, "AITOOLS", months).await?;
++    let _midtrans = midtrans_says(&invoice, "settlement").await;
++    notify(app, &invoice).await;
++
++    Ok(())
++}
++
++async fn standing(a: &Aitools) -> laravel::Result<billing::Status> {
++    let apps = Catalog::load().await?;
++
++    billing::status(a.tenant.id, apps.find("AITOOLS").expect("in the catalogue")).await
++}
++
++fn now() -> Timestamp {
++    laravel::now().timestamp()
++}
++
++#[laravel::test(app = charging)]
++async fn a_free_app_has_no_quota(_app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++
++    let status = standing(&a).await?;
++    assert_eq!(status.status, Standing::Free);
++    assert!(status.quota.is_none() && status.ends_at.is_none() && status.monthly_amount.is_none());
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn pricing_an_app_in_use_starts_an_unpaid_grace(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++
++    let status = standing(&a).await?;
++    assert_eq!(status.status, Standing::Grace);
++    assert!(status.quota.is_none());
++
++    app.travel(8.days());
++    assert_eq!(standing(&a).await?.status, Standing::Lapsed);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn paying_opens_a_window_that_moves_each_month(app: Application) -> laravel::Result<()> {
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let start = now();
++    paid(&app, &a, 3).await?;
++
++    let status = standing(&a).await?;
++    let quota = status.quota.expect("a paid subscription has a quota");
++    assert_eq!(status.status, Standing::Active);
++    assert_eq!((quota.credits, quota.starts_at), (10_000, start));
++    assert_eq!(quota.ends_at, start.plus(1.month()));
++
++    app.travel(32.days());
++    let next = standing(&a).await?.quota.expect("still paid");
++    assert_eq!(next.starts_at, start.plus(1.month()));
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_later_price_keeps_what_was_bought(app: Application) -> laravel::Result<()> {
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let start = now();
++    paid(&app, &a, 3).await?;
++    billing::set_terms("AITOOLS", 150_000, Some(5_000)).await?;
++
++    assert_eq!(standing(&a).await?.quota.expect("paid").credits, 10_000);
++
++    paid(&app, &a, 1).await?;
++    app.travel_to(start.plus(3.months()).plus(1.day()));
++    assert_eq!(standing(&a).await?.quota.expect("paid").credits, 5_000);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn grace_keeps_the_last_window(app: Application) -> laravel::Result<()> {
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let start = now();
++    paid(&app, &a, 1).await?;
++
++    app.travel(33.days());
++    let status = standing(&a).await?;
++    assert_eq!(status.status, Standing::Grace);
++    assert_eq!(status.quota.expect("the last window").starts_at, start);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_repeated_notification_records_one_period(app: Application) -> laravel::Result<()> {
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let invoice = billing::renewal_invoice(&a.tenant, &a.owner, "AITOOLS", 1).await?;
++    let _midtrans = midtrans_says(&invoice, "settlement").await;
++
++    notify(&app, &invoice).await;
++    notify(&app, &invoice).await;
++
++    app.assert_database_count("subscription_periods", 1).await;
++    assert_eq!(standing(&a).await?.ends_at, Some(now().plus(1.month())));
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn month_end_anchors_neither_repeat_nor_skip_a_window(app: Application) -> laravel::Result<()> {
++    let last_of_january: Timestamp = "2027-01-31T05:00:00Z".parse().expect("a time");
++    app.travel_to(last_of_january);
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    paid(&app, &a, 3).await?;
++
++    let mut starts: Vec<Timestamp> = Vec::new();
++    for _ in 0..89 {
++        let quota = standing(&a).await?.quota.expect("paid for these days");
++        assert!(quota.starts_at <= now() && now() < quota.ends_at);
++        if starts.last() != Some(&quota.starts_at) {
++            assert!(starts.last().is_none_or(|last| *last < quota.starts_at));
++            starts.push(quota.starts_at);
++        }
++        app.travel(1.day());
++    }
++    assert_eq!(starts.len(), 3);
++
++    Ok(())
++}
++
++fn subscription_of(tenant: &Tenant) -> String {
++    format!("/api/tenants/{}/subscription", tenant.public_id)
++}
++
++#[laravel::test(app = charging)]
++async fn an_app_reads_its_subscription(app: Application) -> laravel::Result<()> {
++    app.freeze_second();
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let start = now();
++    paid(&app, &a, 1).await?;
++    let end = start.plus(1.month()).as_second();
++
++    app.get(subscription_of(&a.tenant))
++        .header("authorization", &a.basic)
++        .await
++        .assert_ok()
++        .assert_header("cache-control", "no-store")
++        .assert_json_path("status", "active")
++        .assert_json_path("ends_at", end)
++        .assert_json_path("grace_ends_at", end + 7 * 24 * 60 * 60)
++        .assert_json_path("monthly_amount", 150_000)
++        .assert_json_path("quota.credits", 10_000)
++        .assert_json_path("quota.starts_at", start.as_second())
++        .assert_json_path("quota.ends_at", end);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn only_a_client_with_a_billing_page_may_ask(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let (_, plain) = plain_client().await?;
++    let wrong = format!("Basic {}", STANDARD.encode(format!("{}:salah", a.client.client_id)));
++
++    for credentials in [plain, wrong, "Bearer apa-saja".to_owned()] {
++        app.get(subscription_of(&a.tenant))
++            .header("authorization", &credentials)
++            .await
++            .assert_status(401)
++            .assert_json_path("error", "invalid_client");
++    }
++    app.get(subscription_of(&a.tenant)).await.assert_status(401);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn another_organisation_is_not_readable(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let outsider = User::factory().create().await?;
++    let other = tenants::create(&outsider, "PT Lain", "lain").await?;
++
++    for path in [
++        subscription_of(&other),
++        "/api/tenants/00000000-0000-0000-0000-000000000000/subscription".to_owned(),
++        "/api/tenants/bukan-uuid/subscription".to_owned(),
++    ] {
++        app.get(path)
++            .header("authorization", &a.basic)
++            .await
++            .assert_status(403)
++            .assert_json_path("error", "application_unavailable");
++    }
++
++    Ok(())
++}
++
++async fn token(client: &OauthClient, user: &User) -> laravel::Result<String> {
++    Ok(oauth::issue_tokens(client.id, user.id).await?.access_token)
++}
++
++impl Aitools {
++    async fn post(&self, app: &Application, path: &str, body: serde_json::Value) -> TestResponse {
++        app.post(format!("/api/tenants/{}/{path}", self.tenant.public_id))
++            .header("authorization", &self.basic)
++            .json(body)
++            .await
++    }
++}
++
++#[laravel::test(app = charging)]
++async fn an_owner_renews_from_the_application(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let owner = token(&a.client, &a.owner).await?;
++
++    a.post(&app, "invoices", json!({ "actor_token": owner, "months": 3 }))
++        .await
++        .assert_status(201)
++        .assert_json_path("status", "pending")
++        .assert_json_path("months", 3)
++        .assert_json_path("amount", 450_000)
++        .assert_json_path("lines.0.app", "AITOOLS")
++        .assert_json_path("lines.0.monthly_amount", 150_000);
++    let invoice = Invoice::query().first().await?.expect("an invoice");
++
++    a.post(&app, "invoices/list", json!({ "actor_token": owner }))
++        .await
++        .assert_ok()
++        .assert_json_path("invoices.0.number", invoice.number.clone());
++
++    a.post(&app, "invoices", json!({ "actor_token": owner, "months": 3 }))
++        .await
++        .assert_status(201)
++        .assert_json_path("number", invoice.number.clone());
++    app.assert_database_count("invoices", 1).await;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn only_the_owners_own_token_for_this_client_may_bill(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let member = person(&a, Role::Member, Level::User).await?;
++    let member = token(&a.client, &member).await?;
++    let (plain, _) = plain_client().await?;
++    let elsewhere = token(&plain, &a.owner).await?;
++
++    for path in ["invoices", "invoices/list"] {
++        a.post(&app, path, json!({ "actor_token": member, "months": 1 }))
++            .await
++            .assert_status(403)
++            .assert_json_path("error", "actor_not_allowed");
++        for stranger in [json!(elsewhere), json!("bukan-token"), serde_json::Value::Null] {
++            a.post(&app, path, json!({ "actor_token": stranger, "months": 1 }))
++                .await
++                .assert_status(401)
++                .assert_json_path("error", "invalid_actor");
++        }
++    }
++    app.assert_database_count("invoices", 0).await;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_lapsed_owner_can_still_be_billed(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    lapse(&app).await?;
++    let owner = token(&a.client, &a.owner).await?;
++
++    a.post(&app, "invoices", json!({ "actor_token": owner, "months": 1 }))
++        .await
++        .assert_status(201);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn months_outside_the_choices_are_refused(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let owner = token(&a.client, &a.owner).await?;
++
++    a.post(&app, "invoices", json!({ "actor_token": owner, "months": 2 }))
++        .await
++        .assert_status(422);
++    app.assert_database_count("invoices", 0).await;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_combined_invoice_is_not_listed(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    tenants::activate(&a.tenant, "hrms").await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    billing::set_price("HRMS", 100_000).await?;
++    billing::invoice(&a.tenant, &a.owner, None, 1).await?;
++    let owner = token(&a.client, &a.owner).await?;
++
++    a.post(&app, "invoices/list", json!({ "actor_token": owner }))
++        .await
++        .assert_ok()
++        .assert_json_path("invoices", json!([]));
++
++    Ok(())
++}
++
++const RETURN: &str = "http://localhost:4001/tagihan";
++
++async fn midtrans_opens() -> client::HttpFake {
++    client::fake().with(
++        "app.sandbox.midtrans.com/snap/v1/transactions",
++        client::response()
++            .status(201)
++            .json(json!({ "token": "t", "redirect_url": "https://app.sandbox.midtrans.com/snap/v2/vtweb/t" })),
++    )
++}
++
++/// An unpaid invoice made through the application, and the owner's token.
++async fn owed_invoice(app: &Application, a: &Aitools) -> laravel::Result<(Invoice, String)> {
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    let owner = token(&a.client, &a.owner).await?;
++    a.post(app, "invoices", json!({ "actor_token": owner, "months": 1 }))
++        .await
++        .assert_status(201);
++
++    Ok((Invoice::query().first().await?.expect("an invoice"), owner))
++}
++
++#[laravel::test(app = charging)]
++async fn paying_returns_the_customer_to_the_application(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let (invoice, owner) = owed_invoice(&app, &a).await?;
++    let http = midtrans_opens().await;
++
++    a.post(
++        &app,
++        &format!("invoices/{}/payment", invoice.number),
++        json!({ "actor_token": owner, "return_url": RETURN }),
++    )
++    .await
++    .assert_ok()
++    .assert_json_path("url", "https://app.sandbox.midtrans.com/snap/v2/vtweb/t");
++
++    http.assert_sent(|request| request.data()["callbacks"]["finish"] == RETURN);
++    app.assert_database_has("invoices", json!({ "number": invoice.number, "return_url": RETURN }))
++        .await;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn a_return_address_elsewhere_is_refused(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let (invoice, owner) = owed_invoice(&app, &a).await?;
++    let http = midtrans_opens().await;
++
++    for elsewhere in [
++        "https://jahat.example/",
++        "http://localhost:4001.jahat.example/",
++        "http://localhost:4002/",
++        "https://localhost:4001/",
++        "javascript:alert(1)",
++        "/tagihan",
++    ] {
++        a.post(
++            &app,
++            &format!("invoices/{}/payment", invoice.number),
++            json!({ "actor_token": owner, "return_url": elsewhere }),
++        )
++        .await
++        .assert_status(422);
++    }
++    http.assert_sent_count(0);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn checking_the_status_settles_a_paid_invoice(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let (invoice, owner) = owed_invoice(&app, &a).await?;
++    let _midtrans = midtrans_says(&invoice, "settlement").await;
++
++    a.post(
++        &app,
++        &format!("invoices/{}/status", invoice.number),
++        json!({ "actor_token": owner }),
++    )
++    .await
++    .assert_ok()
++    .assert_json_path("status", "paid")
++    .assert_json_path("number", invoice.number.clone());
++    assert_eq!(standing(&a).await?.status, Standing::Active);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn an_invoice_that_is_not_this_tenants_or_this_apps_is_not_found(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    // Switched on while it is still free, so that renewing everything covers two applications.
++    tenants::activate(&a.tenant, "hrms").await?;
++    let (_, owner) = owed_invoice(&app, &a).await?;
++    let stranger = User::factory().create().await?;
++    let other = tenants::create(&stranger, "PT Lain", "lain").await?;
++    tenants::activate(&other, "hrms").await?;
++    billing::set_price("HRMS", 100_000).await?;
++    let theirs = billing::renewal_invoice(&other, &stranger, "HRMS", 1).await?;
++    let other_app = billing::renewal_invoice(&a.tenant, &a.owner, "HRMS", 1).await?;
++    let combined = billing::invoice(&a.tenant, &a.owner, None, 1).await?;
++    assert_eq!(billing::lines_of(&combined).await?.len(), 2);
++    let http = midtrans_opens().await;
++
++    for number in [
++        &theirs.number,
++        &other_app.number,
++        &combined.number,
++        &"TIDAK-ADA".to_owned(),
++    ] {
++        for (path, body) in [
++            ("payment", json!({ "actor_token": owner, "return_url": RETURN })),
++            ("status", json!({ "actor_token": owner })),
++        ] {
++            a.post(&app, &format!("invoices/{number}/{path}"), body)
++                .await
++                .assert_status(404)
++                .assert_json_path("error", "not_found");
++        }
++    }
++    http.assert_sent_count(0);
++
++    Ok(())
++}
++
++const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
++
++async fn superadmin() -> laravel::Result<User> {
++    let user = User::factory().with_two_factor(SECRET).superadmin().create().await?;
++
++    User::find_or_fail(user.id).await
++}
++
++/// A change made in the operator's panel, having just proved who they are.
++async fn operate(app: &Application, admin: &User, method: &str, path: &str, body: serde_json::Value) -> TestResponse {
++    let request = match method {
++        "post" => app.post(path),
++        _ => app.put(path),
++    };
++
++    request
++        .acting_as(admin)
++        .with_session(json!({ "auth_time": now().as_second() }))
++        .json(body)
++        .await
++}
++
++fn client_form(confidential: bool, billing_page: bool) -> serde_json::Value {
++    json!({
++        "name": "AI Tools",
++        "redirect_uris": CALLBACK,
++        "app_code": "AITOOLS",
++        "confidential": confidential,
++        "billing_page": billing_page,
++        "reason": "halaman tagihan",
++    })
++}
++
++#[laravel::test(app = charging)]
++async fn the_operator_marks_a_client_and_sets_its_quota(app: Application) -> laravel::Result<()> {
++    offer_aitools().await?;
++    let admin = superadmin().await?;
++
++    operate(&app, &admin, "post", "/superadmin/clients", client_form(true, true))
++        .await
++        .assert_redirect();
++    let client = OauthClient::query().first().await?.expect("registered");
++    assert!(client.billing_page);
++    app.get(format!("/superadmin/clients/{}", client.id))
++        .acting_as(&admin)
++        .await
++        .assert_inertia()
++        .equals("client.billingPage", true);
++
++    let price = "/superadmin/applications/AITOOLS/price";
++    operate(
++        &app,
++        &admin,
++        "put",
++        price,
++        json!({ "amount": 150_000, "reason": "tarif awal" }),
++    )
++    .await
++    .assert_invalid(&["monthly_credits"]);
++    operate(
++        &app,
++        &admin,
++        "put",
++        price,
++        json!({ "amount": 150_000, "monthly_credits": 10_000, "reason": "tarif awal" }),
++    )
++    .await
++    .assert_redirect();
++    app.assert_database_has(
++        "app_prices",
++        json!({ "app_code": "AITOOLS", "monthly_credits": 10_000 }),
++    )
++    .await;
++
++    let last = Catalog::load().await?.all().len() - 1;
++    app.get("/superadmin/applications")
++        .acting_as(&admin)
++        .await
++        .assert_inertia()
++        .equals(&format!("applications.{last}.credits"), 10_000);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn the_panel_refuses_a_billing_page_on_a_public_client(app: Application) -> laravel::Result<()> {
++    offer_aitools().await?;
++    let admin = superadmin().await?;
++
++    operate(&app, &admin, "post", "/superadmin/clients", client_form(false, true))
++        .await
++        .assert_invalid(&["billing_page"]);
++    app.assert_database_count("oauth_clients", 0).await;
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn taking_the_billing_page_away_signs_out_a_lapsed_owner(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let admin = superadmin().await?;
++    lapse(&app).await?;
++    token(&a.client, &a.owner).await?;
++
++    operate(
++        &app,
++        &admin,
++        "put",
++        &format!("/superadmin/clients/{}", a.client.id),
++        client_form(true, false),
++    )
++    .await
++    .assert_redirect();
++
++    let open = OauthToken::query()
++        .filter(OauthToken::user_id.eq(a.owner.id) & OauthToken::revoked_at.is_null())
++        .count()
++        .await?;
++    assert_eq!(open, 0);
++
++    Ok(())
++}
++
++#[laravel::test(app = charging)]
++async fn revenue_is_split_by_application(app: Application) -> laravel::Result<()> {
++    let a = aitools().await?;
++    let admin = superadmin().await?;
++    billing::set_terms("AITOOLS", 150_000, Some(10_000)).await?;
++    paid(&app, &a, 3).await?;
++
++    app.get("/superadmin/billing")
++        .acting_as(&admin)
++        .await
++        .assert_inertia()
++        .has_count("revenueByApp", 1)
++        .equals("revenueByApp.0.app", "AITOOLS")
++        .equals("revenueByApp.0.amount", 450_000);
++
++    Ok(())
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/database/migrations/2026_12_17_000000_add_in_app_billing.rs database/migrations/2026_12_17_000000_add_in_app_billing.rs
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/database/migrations/2026_12_17_000000_add_in_app_billing.rs	1970-01-01 07:00:00
++++ database/migrations/2026_12_17_000000_add_in_app_billing.rs	2026-12-17 14:34:09
+@@ -0,0 +1,49 @@
++use laravel::db::AnyTransaction;
++
++pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
++    tx.schema()
++        .alter("oauth_clients", |table| {
++            // The application shows the tenant's billing itself.
++            table.boolean("billing_page").default(false);
++        })
++        .await?;
++
++    tx.schema()
++        .alter("app_prices", |table| {
++            table.big_integer("monthly_credits").nullable();
++        })
++        .await?;
++
++    tx.schema()
++        .alter("invoice_lines", |table| {
++            table.big_integer("monthly_credits").nullable();
++        })
++        .await?;
++
++    tx.schema()
++        .alter("invoices", |table| {
++            table.string("return_url").length(1024).nullable();
++        })
++        .await?;
++
++    tx.schema()
++        .alter("subscriptions", |table| {
++            // Where the monthly quota windows are counted from.
++            table.timestamp("anchored_at").nullable();
++        })
++        .await?;
++
++    tx.schema()
++        .create("subscription_periods", |table| {
++            table.id();
++            table.foreign_id("tenant_id").constrained().cascade_on_delete();
++            table.string("app_code").length(16);
++            table.timestamp("starts_at");
++            table.timestamp("ends_at");
++            table.big_integer("monthly_credits").nullable();
++            table.timestamps();
++
++            table.index(["tenant_id", "app_code", "starts_at"]);
++        })
++        .await
++}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/components/superadmin/client-form.tsx resources/js/components/superadmin/client-form.tsx
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/components/superadmin/client-form.tsx	2026-12-14 21:16:07
++++ resources/js/components/superadmin/client-form.tsx	2026-12-17 14:54:48
+@@ -21,6 +21,7 @@
+     launchUrl: string | null;
+     backchannelLogoutUri: string | null;
+     eventsUri: string | null;
++    billingPage: boolean;
+ }
+ 
+ const NONE = '__none';
+@@ -48,9 +49,13 @@
+     const [backchannel, setBackchannel] = useState(client?.backchannelLogoutUri ?? '');
+     const [events, setEvents] = useState(client?.eventsUri ?? '');
+     const [confidential, setConfidential] = useState(true);
++    const [billingPage, setBillingPage] = useState(client?.billingPage ?? false);
+     const [reason, setReason] = useState('');
+     const [otp, setOtp] = useState('');
+ 
++    // The billing API is asked with a secret, about one application of the catalog.
++    const mayBill = app !== NONE && (client ? !client.public : confidential);
++
+     const close = (next: boolean) => {
+         if (!next) {
+             clear();
+@@ -102,6 +107,7 @@
+                                 backchannel_logout_uri: backchannel,
+                                 events_uri: events,
+                                 ...(client ? {} : { confidential }),
++                                billing_page: mayBill && billingPage,
+                                 ...proof(reason, otp),
+                             },
+                             () => close(false),
+@@ -195,6 +201,23 @@
+                                 />
+                             </Field>
+                         )}
++                        {mayBill && (
++                            <Field
++                                orientation="horizontal"
++                                data-invalid={errors.billing_page ? true : undefined}
++                                className="items-center justify-between gap-4 rounded-lg border p-3"
++                            >
++                                <div>
++                                    <FieldLabel htmlFor="client-billing">Punya halaman tagihan</FieldLabel>
++                                    <FieldDescription>
++                                        Aplikasi menampilkan dan membayar tagihannya sendiri. Owner dan admin tetap bisa
++                                        masuk saat langganan habis. Isi dulu kuota kredit pada harga aplikasinya.
++                                    </FieldDescription>
++                                    {errors.billing_page && <FieldError>{errors.billing_page}</FieldError>}
++                                </div>
++                                <Switch id="client-billing" checked={billingPage} onCheckedChange={setBillingPage} />
++                            </Field>
++                        )}
+                         <ReasonFields
+                             admin={admin}
+                             reason={reason}
+@@ -210,6 +233,7 @@
+                                 'launch_url',
+                                 'backchannel_logout_uri',
+                                 'events_uri',
++                                ...(mayBill ? ['billing_page'] : []),
+                             ]}
+                         />
+                     </FieldGroup>
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Applications.tsx resources/js/pages/superadmin/Applications.tsx
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Applications.tsx	2026-12-09 12:04:37
++++ resources/js/pages/superadmin/Applications.tsx	2026-12-17 14:55:06
+@@ -38,6 +38,7 @@
+     dependents: string[];
+     retired: boolean;
+     price: number | null;
++    credits: number | null;
+     tenants: number;
+     clients: number;
+ }
+@@ -140,6 +141,7 @@
+     const [pricing, setPricing] = useState(false);
+     const [retiring, setRetiring] = useState(false);
+     const [amount, setAmount] = useState(app.price === null ? '' : String(app.price));
++    const [credits, setCredits] = useState(app.credits === null ? '' : String(app.credits));
+     const path = `/superadmin/applications/${app.code}`;
+ 
+     return (
+@@ -204,6 +206,11 @@
+             <CardFooter className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t pt-4 text-sm">
+                 <span className="font-medium tabular-nums">
+                     {app.price === null ? 'Gratis' : `${rupiah(app.price)}/bln`}
++                    {app.credits !== null && (
++                        <span className="block text-xs font-normal text-muted-foreground">
++                            {app.credits.toLocaleString('id-ID')} kredit/bln
++                        </span>
++                    )}
+                 </span>
+                 <span className="text-xs text-muted-foreground">
+                     {app.tenants} tenant · {app.clients} klien SSO
+@@ -220,7 +227,7 @@
+                 action="Simpan harga"
+                 method="put"
+                 url={`${path}/price`}
+-                data={{ amount: Number(amount) }}
++                data={{ amount: Number(amount), ...(credits ? { monthly_credits: Number(credits) } : {}) }}
+                 ready={amount !== ''}
+             >
+                 <Field className="gap-2">
+@@ -233,6 +240,20 @@
+                         placeholder="0"
+                     />
+                     <FieldDescription>{amount ? rupiah(Number(amount)) : 'Belum diisi'}</FieldDescription>
++                </Field>
++                <Field className="gap-2">
++                    <FieldLabel htmlFor={`credits-${app.code}`}>Kuota kredit per bulan</FieldLabel>
++                    <Input
++                        id={`credits-${app.code}`}
++                        inputMode="numeric"
++                        value={credits}
++                        onChange={(event) => setCredits(event.target.value.replace(/\D/g, ''))}
++                        placeholder="Tanpa kuota"
++                    />
++                    <FieldDescription>
++                        Jatah kredit AI tiap tenant per bulan langganan. Wajib untuk aplikasi yang punya halaman
++                        tagihan. Dikosongkan berarti kuota lama tetap dipakai.
++                    </FieldDescription>
+                 </Field>
+             </ChangeDialog>
+             <ChangeDialog
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Billing.tsx resources/js/pages/superadmin/Billing.tsx
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Billing.tsx	2026-12-09 11:28:26
++++ resources/js/pages/superadmin/Billing.tsx	2026-12-17 14:55:06
+@@ -6,11 +6,11 @@
+ import type { InvoiceStatus } from '@/components/console/money';
+ import { Notice } from '@/components/notice';
+ import { StatusBadge } from '@/components/status-badge';
+-import { RevenueChart } from '@/components/superadmin/charts';
++import { RevenueChart, monthLabel } from '@/components/superadmin/charts';
+ import { ListToolbar, PageFooter, useServerFilter } from '@/components/superadmin/list';
+ import { Blank, when } from '@/components/superadmin/parts';
+ import type { Admin, Paginated } from '@/components/superadmin/types';
+-import { Card, CardContent } from '@/components/ui/card';
++import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
+ import SuperadminLayout from '@/layouts/SuperadminLayout';
+ 
+@@ -31,11 +31,12 @@
+     canPay: boolean;
+     invoices: Paginated<Row>;
+     revenue: { month: string; amount: number }[];
++    revenueByApp: { month: string; app: string; amount: number }[];
+     stats: { paid: number; pending: number; pendingAmount: number; subscriptions: number };
+     filters: { q: string | null; status: string | null };
+ }
+ 
+-export default function Billing({ paymentsEnabled, canPay, invoices, revenue, stats, filters }: Props) {
++export default function Billing({ paymentsEnabled, canPay, invoices, revenue, revenueByApp, stats, filters }: Props) {
+     const state = useServerFilter('/superadmin/billing', 'status', filters);
+     const total = revenue.reduce((sum, row) => sum + row.amount, 0);
+ 
+@@ -82,6 +83,39 @@
+                 </Stats>
+ 
+                 <RevenueChart rows={revenue} format={rupiah} />
++
++                {revenueByApp.length > 0 && (
++                    <Card>
++                        <CardHeader>
++                            <CardTitle>Pemasukan per aplikasi</CardTitle>
++                            <CardDescription>
++                                Baris tagihan lunas setahun terakhir, dibagi menurut aplikasi dan bulan pembayarannya.
++                            </CardDescription>
++                        </CardHeader>
++                        <CardContent>
++                            <Table>
++                                <TableHeader>
++                                    <TableRow>
++                                        <TableHead>Bulan</TableHead>
++                                        <TableHead>Aplikasi</TableHead>
++                                        <TableHead className="text-right">Jumlah</TableHead>
++                                    </TableRow>
++                                </TableHeader>
++                                <TableBody>
++                                    {revenueByApp.map((row) => (
++                                        <TableRow key={`${row.month}-${row.app}`}>
++                                            <TableCell>{monthLabel(row.month)}</TableCell>
++                                            <TableCell className="font-medium">{row.app}</TableCell>
++                                            <TableCell className="text-right tabular-nums">
++                                                {rupiah(row.amount)}
++                                            </TableCell>
++                                        </TableRow>
++                                    ))}
++                                </TableBody>
++                            </Table>
++                        </CardContent>
++                    </Card>
++                )}
+ 
+                 <ListToolbar
+                     state={state}
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Client.tsx resources/js/pages/superadmin/Client.tsx
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/resources/js/pages/superadmin/Client.tsx	2026-12-09 11:28:26
++++ resources/js/pages/superadmin/Client.tsx	2026-12-17 14:54:48
+@@ -169,6 +169,7 @@
+                                     <Fact label="Aplikasi katalog">
+                                         {client.appCode ? <Badge variant="secondary">{client.appCode}</Badge> : 'Bukan'}
+                                     </Fact>
++                                    <Fact label="Halaman tagihan">{client.billingPage ? 'Ada' : 'Tidak ada'}</Fact>
+                                     <Fact label="Terdaftar">{when(client.createdAt)}</Fact>
+                                     <Fact label="Secret diganti">{when(client.secretRotatedAt)}</Fact>
+                                     <Fact label="Alamat peluncuran">{client.launchUrl ?? '—'}</Fact>
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/docs/billing.md docs/billing.md
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/docs/billing.md	2026-12-08 22:36:02
++++ docs/billing.md	2026-12-17 14:57:18
+@@ -34,6 +34,41 @@
+ 
+ Harga baru berlaku untuk tagihan berikutnya. Tenant yang sudah memakai aplikasi itu saat harga pertama kali dipasang mendapat masa tenggang 7 hari.
+ 
++## Kuota kredit bulanan
++
++Untuk aplikasi yang menjatah pemakaian (AI-TOOLS), harga membawa kuota kredit per bulan:
++
++```sh
++cargo run -- billing:price AITOOLS 150000 --credits 10000   # contoh angka
++```
++
++Di panel superadmin: **Katalog aplikasi** → menu aplikasi → **Atur harga** → **Kuota kredit per bulan**.
++
++- Tanpa `--credits`, kuota yang lama tetap dipakai. Aplikasi yang klien SSO-nya punya halaman tagihan wajib punya kuota.
++- Kuota berlaku per bulan langganan, dihitung dari saat langganan mulai (atau mulai lagi setelah habis). Membayar 12 bulan memberi jatah tiap bulan, bukan sekaligus.
++- Yang berlaku adalah angka saat tagihan dibuat. Angka baru hanya untuk tagihan berikutnya, sama seperti harga.
++- ESAS hanya menyimpan jatahnya. Pemakaian dihitung dan dibatasi oleh aplikasinya sendiri.
++
++## Aplikasi yang menampilkan tagihannya sendiri
++
++Uang dan tagihan tetap di ESAS; aplikasi hanya menampilkan dan membuka pembayarannya lewat [API tagihan](sso-integration.md#api-tagihan). Contoh untuk AI-TOOLS:
++
++1. Panel superadmin → **Katalog aplikasi** → **Tambah aplikasi**, kode `AITOOLS`, **tanpa prasyarat**.
++2. Pasang harga beserta kuotanya.
++3. Daftarkan klien dengan halaman tagihan:
++
++```sh
++cargo run -- sso:client "AI Tools" \
++  --redirect https://aitools.example.com/api/sso/callback \
++  --app AITOOLS --billing-page
++```
++
++Untuk klien yang sudah ada: panel superadmin → klien itu → **Ubah** → **Punya halaman tagihan**.
++
++Halaman tagihan hanya bisa dinyalakan untuk klien yang punya secret, terikat pada aplikasi tanpa prasyarat, dan (bila berbayar) sudah punya kuota. Mematikannya langsung mengeluarkan owner dan admin yang langganannya sudah lewat.
++
++Pendapatan per aplikasi per bulan ada di panel superadmin, halaman **Tagihan**.
++
+ ## Notifikasi pembayaran
+ 
+ Di dashboard Midtrans, Settings → Configuration → **Payment Notification URL**:
+@@ -53,5 +88,5 @@
+ 
+ ## Yang perlu dikerjakan operator
+ 
+-- Refund dan chargeback hanya ditandai di tagihan dan jejak audit. Masa langganannya tidak dicabut otomatis.
++- Refund dan chargeback hanya ditandai di tagihan dan jejak audit. Masa langganan dan kuotanya tidak dicabut otomatis.
+ - Tidak ada PPN, faktur pajak, prorata, atau email pengingat.
+diff -ruN -x superpowers .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/docs/sso-integration.md docs/sso-integration.md
+--- .superpowers/sdd/2026-12-17-ai-tools-billing-stage-1/orig/docs/sso-integration.md	2026-12-13 14:12:49
++++ docs/sso-integration.md	2026-12-17 14:57:18
+@@ -125,11 +125,13 @@
+ | Isian | Nilai | Artinya |
+ |---|---|---|
+ | `app_role` | `user` atau `admin` | Tingkat akses ke aplikasi Anda di tenant itu |
+-| `permissions` | `<kode>.access`, ditambah `<kode>.manage` untuk `admin` | Hal yang sama dalam bentuk izin |
++| `permissions` | `<kode>.access`, ditambah `<kode>.manage` untuk `admin` | Hal yang sama dalam bentuk izin. Klien ber-halaman-tagihan juga bisa menerima [`<kode>.billing`](#halaman-tagihan) |
+ | `role` | `owner`, `admin`, `member` | Peran di console ESAS, **bukan** hak di dalam aplikasi Anda |
+ 
+ ESAS hanya menentukan **siapa boleh membuka aplikasi Anda**. Apa yang boleh dilakukan di dalamnya (misalnya menyetujui cuti atau memposting jurnal) ditentukan dan disimpan oleh aplikasi Anda sendiri, dengan `sub` dan `id` tenant sebagai kunci. Pakai `app_role: "admin"` untuk menentukan siapa yang boleh mengatur izin tersebut.
+ 
++`userinfo` untuk klien yang diikat juga memuat `"two_factor": true` atau `false`: apakah akun itu memakai verifikasi dua langkah. Semua cara masuk di ESAS meminta kodenya bila aktif, jadi aplikasi yang mewajibkannya untuk tindakan tertentu cukup membaca klaim ini.
++
+ Admin tenant mengatur akses di console, menu **Anggota**. Saat aplikasi diaktifkan, para pemilik tenant otomatis menjadi admin aplikasi itu; anggota lain belum punya akses.
+ 
+ Pisahkan data per `id` tenant, yang tidak pernah berubah. Daftar `tenants` hanya memuat tenant yang memberi orang itu akses. Saat tidak ada lagi, `userinfo` menjawab `401` dan refresh ditolak. Perubahan akses berlaku pada panggilan `userinfo` berikutnya.
+@@ -280,6 +282,75 @@
+ 3. Jalankan lagi tanpa `--dry-run`. Undangan yang dibuat client itu dibatalkan, akses yang diberikannya ditutup, dan keanggotaan Karyawan yang dibuatnya dan tidak punya akses lain dihapus. Admin dilewati dan disebut di keluaran.
+ 
+ Pemilik dan Admin menerima ringkasan tiap jam bila aplikasi memberi atau mencabut akses (`app-access:report`, dijalankan penjadwal).
++
++## API tagihan
++
++Untuk aplikasi yang menampilkan tagihannya sendiri. Klien harus didaftarkan dengan `--billing-page` (atau ditandai di panel superadmin); klien lain tidak berubah perilakunya.
++
++### Halaman tagihan
++
++Peran `owner` dan `admin` organisasi yang punya akses aplikasinya menerima izin tambahan `<kode>.billing`. Tampilkan halaman tagihan hanya untuk yang memilikinya.
++
++| Keadaan langganan | Owner dan admin | Anggota lain |
++|---|---|---|
++| Gratis, aktif, atau masa tenggang | `<kode>.access`, `<kode>.billing` (dan `<kode>.manage` bila admin aplikasi) | `<kode>.access` (dan `<kode>.manage`) |
++| Lewat masa tenggang | **hanya** `<kode>.billing` | tidak bisa masuk |
++
++Jadi **periksa `<kode>.access` sebelum membuka fitur apa pun**: orang yang hanya punya `<kode>.billing` hanya boleh ke halaman tagihan (dan hal lain yang memang tetap Anda izinkan saat menunggak, misalnya mengunduh datanya). `app_role` tidak turun saat menunggak, jadi jangan memakainya sebagai izin masuk.
++
++### Endpoint
++
++Autentikasi HTTP Basic (`client_id:client_secret`). `{tenant}` adalah `tenants[].id` dari `userinfo`. Semuanya di bawah `{ESAS}/api/tenants/{tenant}`. Waktu dalam detik Unix; jumlah dalam rupiah.
++
++| Endpoint | Isi permintaan | Guna |
++|---|---|---|
++| `GET /subscription` | | Status, harga, masa berlaku, kuota bulan ini |
++| `POST /invoices/list` | `actor_token` | 24 tagihan terbaru aplikasi ini |
++| `POST /invoices` | `actor_token`, `months` (1, 3, 6, 12) | Tagihan perpanjangan, juga saat masih aktif. Dijawab 201 |
++| `POST /invoices/{nomor}/payment` | `actor_token`, `return_url` | `{ "url": "..." }`, halaman bayar Midtrans |
++| `POST /invoices/{nomor}/status` | `actor_token` | Periksa ulang ke Midtrans, kembalikan tagihannya |
++
++`actor_token` adalah access token orang yang sedang memakai halaman itu: terbit untuk client yang sama, masih berlaku, dan pemiliknya punya `<kode>.billing` di organisasi itu.
++
++```json
++{ "status": "active", "ends_at": 1800000000, "grace_ends_at": 1800604800,
++  "monthly_amount": 150000,
++  "quota": { "credits": 10000, "starts_at": 1797321600, "ends_at": 1800000000 } }
++```
++
++| `status` | Arti |
++|---|---|
++| `free` | Tanpa harga atau billing mati. Semua isian lain `null` |
++| `active` | Sudah dibayar sampai `ends_at` |
++| `grace` | Belum dibayar, masih boleh dipakai sampai `grace_ends_at` |
++| `lapsed` | Lewat masa tenggang |
++
++`quota` adalah jatah untuk jendela bulan yang sedang berjalan. Saat `starts_at`-nya berganti, pemakaian mulai dari nol lagi. Selama masa tenggang jendela terakhir tetap dikembalikan, tanpa jatah baru. `quota` bernilai `null` bila `free`, `lapsed`, atau belum pernah dibayar. ESAS tidak menghitung pemakaian; itu tugas aplikasi Anda.
++
++Sebuah tagihan:
++
++```json
++{ "number": "...", "status": "pending", "months": 1, "amount": 150000,
++  "created_at": 1797321600, "paid_at": null,
++  "lines": [{ "app": "AITOOLS", "monthly_amount": 150000 }] }
++```
++
++`status`: `pending`, `paid`, `failed`, `expired`, atau `refunded`. Tagihan gabungan beberapa aplikasi (dibuat di console) tidak muncul di sini.
++
++`return_url` harus berada pada skema, host, dan port yang sama dengan salah satu redirect URI klien. Midtrans hanya menerima satu halaman per tagihan, jadi alamat kembali yang dipakai adalah yang dikirim saat halaman pertama kali dibuka. Kembalinya pelanggan bukan bukti bayar: panggil `/status`, lalu baca `/subscription`.
++
++### Kesalahan API tagihan
++
++| HTTP | `error` | Arti |
++|---|---|---|
++| 401 | `invalid_client` | Client atau secret salah, client publik, atau tanpa halaman tagihan |
++| 401 | `invalid_actor` | `actor_token` kosong, kedaluwarsa, atau milik client lain |
++| 403 | `actor_not_allowed` | Orang itu tidak boleh mengurus tagihan organisasi ini |
++| 403 | `application_unavailable` | Organisasi tidak aktif, atau aplikasinya belum diaktifkan |
++| 404 | `not_found` | Nomor tagihan bukan milik organisasi dan aplikasi ini |
++| 422 | | Bentuk kesalahan validasi biasa: `months`, `return_url`, atau `billing` (tidak ada yang perlu dibayar, tagihan sudah tidak bisa dibayar, Midtrans belum siap) |
++| 429 | | Lebih dari 600 baca langganan atau 60 permintaan lain per menit per client |
++| 502 | | Midtrans tidak bisa ditanya saat `/status` |
+ 
+ ## Kunci tanda tangan
+ 

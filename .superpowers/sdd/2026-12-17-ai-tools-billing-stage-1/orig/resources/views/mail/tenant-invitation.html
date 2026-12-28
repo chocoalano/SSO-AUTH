@@ -1,0 +1,12 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Anda diundang ke {{ tenant }}</h1>
+    <p>Anda diundang bergabung ke tenant <strong>{{ tenant }}</strong> di {{ app_name }}.</p>
+    <p>Masuk atau daftar memakai alamat email ini, lalu terima undangannya.</p>
+
+    {{ button("Lihat undangan", url, "Undangan menunggu di halaman tenant") }}
+
+    <p>Tidak mengenal pengirimnya? Abaikan email ini.</p>
+{% endblock %}

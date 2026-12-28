@@ -1,0 +1,10 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Anda mendapat akses baru</h1>
+    <p>Halo {{ name }},</p>
+    <p><strong>{{ tenant }}</strong> memberi Anda akses ke {{ application }} lewat akun {{ app_name }} Anda.</p>
+
+    {{ button("Buka akun saya", url, "Masuk dengan akun yang sudah Anda pakai") }}
+{% endblock %}

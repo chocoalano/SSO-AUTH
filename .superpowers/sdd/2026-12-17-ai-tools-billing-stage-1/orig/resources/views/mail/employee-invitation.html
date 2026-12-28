@@ -1,0 +1,12 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Aktifkan akun Anda</h1>
+    <p>Halo {{ name }},</p>
+    <p><strong>{{ tenant }}</strong> memberi Anda akses ke {{ application }} lewat akun {{ app_name }}.</p>
+
+    {{ button("Aktifkan akun", url, "Tautan ini berlaku 7 hari") }}
+
+    <p>Tautan ini khusus untuk Anda, jangan diteruskan. Tidak mengenal pengirimnya? Abaikan email ini.</p>
+{% endblock %}

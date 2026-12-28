@@ -1,0 +1,12 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>Verifikasi email Anda</h1>
+    <p>Halo {{ name }},</p>
+    <p>Terima kasih sudah membuat akun {{ app_name }}. Pastikan alamat email ini milik Anda supaya akun bisa dipakai masuk ke console dan aplikasi.</p>
+
+    {{ button("Verifikasi email saya", url, "Tautan berlaku 60 menit") }}
+
+    <p>Tidak merasa mendaftar? Abaikan saja email ini.</p>
+{% endblock %}

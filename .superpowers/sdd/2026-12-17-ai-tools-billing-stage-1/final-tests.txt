@@ -1,0 +1,221 @@
+    Blocking waiting for file lock on build directory
+   Compiling example-app v0.1.0 (/Users/ict/Documents/MyProjects/LARARUST/ERP-PLATFORM/SSO-AUTH)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 51s
+     Running tests/access_notices.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/fa395e61e6ccd3ec/out/access_notices-fa395e61e6ccd3ec)
+
+running 9 tests
+test deactivating_the_application_tells_everyone_who_used_it ... ok
+test suspending_a_member_is_announced_and_so_is_letting_them_back ... ok
+test the_hourly_check_closes_what_a_lapsed_subscription_shut ... ok
+test suspending_a_tenant_tells_its_members_applications ... ok
+test removing_a_member_signs_them_out_and_says_why ... ok
+test a_new_level_is_announced_without_signing_anyone_out ... ok
+test only_the_application_concerned_hears_about_its_access ... ok
+test access_through_another_tenant_keeps_them_signed_in ... ok
+test the_notice_lists_what_the_person_may_open_now ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.71s
+
+     Running tests/app_access_api.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/54cf777747cbe235/out/app_access_api-54cf777747cbe235)
+
+running 30 tests
+test a_wrong_secret_or_a_public_client_is_refused ... ok
+test a_console_invitation_keeps_its_role_and_mail ... ok
+test an_address_is_matched_however_it_is_written ... ok
+test a_suspended_member_is_refused ... ok
+test a_request_holds_one_to_a_hundred_people ... ok
+test an_active_member_gets_access_and_a_notice ... ok
+test an_admin_of_the_app_is_not_downgraded ... ok
+test a_tenant_without_the_application_is_refused ... ok
+test an_app_invites_an_employee ... ok
+test an_employee_or_someone_without_the_app_cannot_act ... ok
+test an_expired_or_borrowed_token_is_refused ... ok
+test invitations_sent_again_count_against_the_daily_mail_allowance ... ok
+test cancelling_and_inviting_again_does_not_mail_at_once ... ok
+test an_invitation_another_application_needs_stays ... ok
+test each_client_gets_sixty_requests_a_minute ... ok
+test one_bad_entry_does_not_fail_the_others ... ok
+test each_client_gets_three_hundred_revocations_a_minute ... ok
+test revocation_needs_the_secret_and_the_switch ... ok
+test repeating_a_request_sends_one_mail_for_a_while ... ok
+test it_waits_for_the_tenant_to_allow_it ... ok
+test owners_and_app_admins_are_protected ... ok
+test new_people_stop_at_the_daily_limit ... ok
+test revoking_needs_to_say_who ... ok
+test the_secret_alone_cannot_invite ... ok
+test revoking_someone_unknown_succeeds ... ok
+test the_application_comes_from_the_client ... ok
+test revoking_cancels_a_waiting_invitation ... ok
+test revoking_does_not_return_the_quota ... ok
+test revoking_ends_the_applications_tokens ... ok
+test revoking_closes_only_that_application ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.10s
+
+     Running tests/app_notices.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/56ffe2ffe94af46c/out/app_notices-56ffe2ffe94af46c)
+
+running 6 tests
+test notices_only_go_to_safe_addresses ... ok
+test logging_out_tells_every_application_that_listens ... ok
+test suspending_restoring_and_renaming_are_announced ... ok
+test account_changes_are_pushed_as_security_event_tokens ... ok
+test a_refused_delivery_is_a_failure ... ok
+test the_logout_token_is_signed_and_names_the_user ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+     Running tests/billing.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/a63f5365c50ae400/out/billing-a63f5365c50ae400)
+
+running 14 tests
+test a_notification_is_only_a_hint ... ok
+test paying_sends_the_owner_to_midtrans_once_per_invoice ... ok
+test a_priced_application_cannot_be_activated_without_paying ... ok
+test a_payment_of_another_amount_or_merchant_is_ignored ... ok
+test a_settled_payment_extends_the_subscription_and_activates_once ... ok
+test free_applications_still_activate_directly ... ok
+test a_lapsed_subscription_closes_the_application_after_the_grace_period ... ok
+test billing_belongs_to_the_managers_of_that_tenant ... ok
+test the_owner_can_ask_for_the_status_and_an_abandoned_invoice_expires ... ok
+test the_owner_gets_one_invoice_for_what_is_owed ... ok
+test with_payments_off_a_priced_application_costs_nothing ... ok
+test the_overview_warns_the_owner_before_a_subscription_ends ... ok
+test renewing_early_adds_to_the_time_already_paid ... ok
+test pricing_an_application_in_use_gives_its_users_the_grace_period ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+
+     Running tests/console_sso.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/44c287d992581fb4/out/console_sso-44c287d992581fb4)
+
+running 6 tests
+test a_client_can_be_linked_to_an_application_from_the_console ... ok
+test an_application_is_closed_to_users_whose_tenant_has_not_activated_it ... ok
+test a_refresh_token_stops_working_when_access_is_lost ... ok
+test retrying_a_refused_refresh_token_does_not_end_later_sign_ins ... ok
+test the_overview_launches_only_active_applications ... ok
+test userinfo_lists_the_tenants_that_grant_the_application ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
+
+     Running tests/in_app_billing.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/cea07894867737ae/out/in_app_billing-cea07894867737ae)
+
+running 36 tests
+test a_billing_page_is_refused_for_an_application_with_prerequisites ... ok
+test a_prerequisite_cannot_be_given_to_an_application_with_a_billing_page ... ok
+test a_billing_page_cannot_be_marked_on_a_client_that_cannot_hold_one ... ok
+test a_price_for_an_app_with_a_billing_page_needs_a_quota ... ok
+test a_lapsed_owners_access_notice_carries_the_billing_pass_only ... ok
+test a_free_app_has_no_quota ... ok
+test a_repeated_notification_records_one_period ... ok
+test a_lapsed_owner_can_still_be_billed ... ok
+test a_return_address_elsewhere_is_refused ... ok
+test a_later_price_keeps_what_was_bought ... ok
+test a_combined_invoice_is_not_listed ... ok
+test an_app_without_a_billing_page_closes_to_everyone ... ok
+test after_the_grace_period_only_an_owner_gets_in_and_only_to_pay ... ok
+test an_owner_renews_from_the_application ... ok
+test an_app_reads_its_subscription ... ok
+test a_return_address_too_long_to_keep_is_refused_before_a_page_is_opened ... ok
+test checking_the_status_settles_a_paid_invoice ... ok
+test another_organisation_is_not_readable ... ok
+test an_invoice_that_is_not_this_tenants_or_this_apps_is_not_found ... ok
+test grace_keeps_the_last_window ... ok
+test months_outside_the_choices_are_refused ... ok
+test paying_returns_the_customer_to_the_application ... ok
+test paying_opens_a_window_that_moves_each_month ... ok
+test only_a_client_with_a_billing_page_may_ask ... ok
+test paid_up_owners_may_pay_and_members_may_not ... ok
+test month_end_anchors_neither_repeat_nor_skip_a_window ... ok
+test only_the_owners_own_token_for_this_client_may_bill ... ok
+test the_console_registers_nothing_when_a_billing_page_is_refused ... ok
+test the_panel_refuses_a_billing_page_on_a_public_client ... ok
+test the_operator_marks_a_client_and_sets_its_quota ... ok
+test pricing_an_app_in_use_starts_an_unpaid_grace ... ok
+test time_paid_for_before_the_quota_existed_gets_the_prices_quota ... ok
+test userinfo_says_whether_the_account_has_two_step_verification ... ok
+test revenue_is_split_by_application ... ok
+test the_scheduled_close_keeps_the_owner_signed_in ... ok
+test taking_the_billing_page_away_signs_out_a_lapsed_owner ... ok
+
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.14s
+
+     Running tests/oauth.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/28172d07c980d735/out/oauth-28172d07c980d735)
+
+running 19 tests
+test an_expired_code_is_rejected ... ok
+test a_mobile_app_signs_in_through_its_own_scheme_without_a_secret ... ok
+test an_unregistered_redirect_uri_is_never_redirected_to ... ok
+test a_client_can_revoke_its_token ... ok
+test a_code_is_exchanged_for_tokens_that_identify_the_user ... ok
+test an_application_can_ask_to_sign_the_user_out ... ok
+test a_refresh_token_works_once_and_reuse_revokes_everything ... ok
+test a_refresh_token_from_before_a_logout_does_not_end_the_next_sign_in ... ok
+test guests_are_sent_to_log_in_first ... ok
+test only_an_app_without_a_secret_may_return_to_a_scheme_of_its_own ... ok
+test pkce_is_required ... ok
+test logging_out_of_esas_ends_access_for_applications ... ok
+test sign_out_never_redirects_to_an_unregistered_address ... ok
+test pruning_removes_only_what_can_no_longer_be_used ... ok
+test changing_the_password_ends_access_for_applications ... ok
+test replaying_a_code_revokes_the_tokens_it_issued ... ok
+test unverified_users_must_verify_before_reaching_an_application ... ok
+test the_client_secret_and_pkce_verifier_must_match ... ok
+test userinfo_rejects_unknown_and_expired_tokens ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+     Running tests/oidc.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/cc39bef210675ee5/out/oidc-cc39bef210675ee5)
+
+running 12 tests
+test discovery_points_clients_to_every_endpoint ... ok
+test re_authentication_only_returns_to_the_authorization_page ... ok
+test a_silent_check_never_shows_a_page ... ok
+test an_application_can_ask_for_a_fresh_sign_in ... ok
+test an_application_only_learns_what_it_asked_for ... ok
+test state_is_required_and_the_issuer_comes_back_with_the_answer ... ok
+test without_the_openid_scope_there_is_no_id_token ... ok
+test max_age_is_measured_from_when_the_person_signed_in ... ok
+test an_id_token_hint_names_the_application_signing_out ... ok
+test an_openid_sign_in_returns_a_signed_id_token ... ok
+test refreshing_renews_the_id_token_without_the_nonce ... ok
+test rotating_the_signing_key_keeps_issued_tokens_checkable ... ok
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+     Running tests/superadmin_access.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/e525b2932884d299/out/superadmin_access-e525b2932884d299)
+
+running 7 tests
+test guests_are_sent_to_sign_in ... ok
+test a_superadmin_needs_two_step_verification ... ok
+test signing_in_with_a_code_counts_as_proof ... ok
+test every_change_needs_a_reason_and_is_recorded_with_it ... ok
+test superadmins_are_made_and_unmade_from_the_terminal ... ok
+test a_change_asks_for_a_code_and_then_trusts_it_for_a_quarter_hour ... ok
+test nobody_else_learns_the_panel_exists_not_even_a_tenant_owner ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+     Running tests/superadmin_applications.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/aaf8fae5245f9002/out/superadmin_applications-aaf8fae5245f9002)
+
+running 8 tests
+test a_client_with_an_unsafe_address_is_not_saved ... ok
+test a_client_is_changed_and_its_secret_replaced ... ok
+test every_token_of_a_client_can_be_revoked ... ok
+test a_mobile_client_keeps_its_own_scheme_when_edited ... ok
+test a_disabled_client_is_shut_out_everywhere ... ok
+test a_client_is_registered_and_its_secret_shown_once ... ok
+test the_operator_offers_prices_and_retires_applications ... ok
+test a_test_notice_shows_whether_the_application_hears ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+     Running tests/superadmin_overview.rs (/Users/ict/.cargo/build/laravel-rust/debug/build/example-app/65a47f806f66ba29/out/superadmin_overview-65a47f806f66ba29)
+
+running 5 tests
+test the_clock_the_pages_count_proof_against_is_in_seconds ... ok
+test billing_security_and_audit_have_their_pages ... ok
+test one_search_finds_people_tenants_and_applications ... ok
+test the_signing_key_is_rotated_from_the_panel ... ok
+test the_overview_counts_the_platform_and_says_what_needs_attention ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+
