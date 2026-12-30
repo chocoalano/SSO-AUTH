@@ -1,5 +1,5 @@
 //! The platform operator's pages. Every route is behind `ensure_superadmin`, and every change also
-//! behind `confirm_superadmin_changes`.
+//! behind `confirm_superadmin_changes`, except showing a license key, which is stricter.
 
 pub mod application_prices;
 pub mod application_retirements;
@@ -13,6 +13,11 @@ pub mod client_tokens;
 pub mod clients;
 pub mod overview;
 pub mod package;
+pub mod panda_license_extensions;
+pub mod panda_license_key_reveals;
+pub mod panda_license_keys;
+pub mod panda_license_revocations;
+pub mod panda_licenses;
 pub mod search;
 pub mod security;
 pub mod signing_keys;

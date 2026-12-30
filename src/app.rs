@@ -1,4 +1,5 @@
 use laravel::foundation::ApplicationBuilder;
+use laravel::head::{Head, Icon, ImageType, OgImage, OgType, TwitterCard};
 use laravel::{Application, inertia, model};
 use spatie_permission::{PermissionConfig, TeamRole, service_provider};
 
@@ -29,6 +30,28 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
+        })
+        .with_head(|head, config| {
+            let name = &config.app.name;
+            head.defaults(
+                Head::new()
+                    .application_name(name)
+                    .meta("apple-mobile-web-app-title", name)
+                    .icon(Icon::new("/favicon.ico").sizes("16x16 32x32 48x48"))
+                    .icon(Icon::new("/favicon-16x16.png").mime(ImageType::Png).sizes("16x16"))
+                    .icon(Icon::new("/favicon-32x32.png").mime(ImageType::Png).sizes("32x32"))
+                    .icon(Icon::new("/favicon.svg").mime(ImageType::Svg))
+                    .apple_touch_icon(Icon::new("/apple-touch-icon.png").sizes("180x180"))
+                    .manifest("/site.webmanifest")
+                    .og_type(OgType::Website)
+                    .og_site_name(name)
+                    .og_image(
+                        OgImage::new("/brand/og-image.jpg")
+                            .alt("Garuda hijau bertengger di atas kubus-kubus aplikasi yang saling terhubung")
+                            .size(1200, 630),
+                    )
+                    .twitter_card(TwitterCard::SummaryLargeImage),
+            );
         })
         .with_routing(|routing, _| {
             routing

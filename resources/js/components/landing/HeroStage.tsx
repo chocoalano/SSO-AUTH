@@ -1,6 +1,6 @@
 import { Building2, Grid2x2, History, LayoutDashboard, Receipt, Users } from 'lucide-react';
 
-import { Mark } from '@/components/brand';
+import { AppIcon } from '@/components/brand';
 import { AppTile } from '@/components/console/app-tile';
 import { StatusBadge } from '@/components/status-badge';
 import { useAppName } from '@/hooks/use-app-name';
@@ -62,7 +62,7 @@ export default function HeroStage() {
                     <div className="grid grid-cols-[14rem_20rem_1fr] overflow-hidden rounded-xl border bg-card text-sm shadow-2xl transform-[perspective(2400px)_rotateX(34deg)_rotateZ(-11deg)_skewX(6deg)]">
                         <div className="border-r p-4">
                             <p className="flex items-center gap-2 font-semibold">
-                                <Mark className="size-5" /> PT Maju Jaya
+                                <AppIcon className="size-5" /> PT Maju Jaya
                             </p>
                             {menu.map(([group, items]) => (
                                 <div key={group} className="mt-5">

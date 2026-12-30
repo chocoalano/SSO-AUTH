@@ -1,7 +1,7 @@
 import { Head, Link } from '@inertiajs/react';
 import { ArrowRight, Ban, ChevronRight, Database, History, KeyRound, MailCheck, UserCog } from 'lucide-react';
 
-import { Logo } from '@/components/brand';
+import { Illustration, Logo } from '@/components/brand';
 import { AppTile } from '@/components/console/app-tile';
 import AppPicker from '@/components/landing/AppPicker';
 import type { BusinessApp } from '@/components/landing/catalog';
@@ -289,7 +289,10 @@ export default function Welcome({ apps, signedIn }: { apps: BusinessApp[]; signe
 
                 <section className="border-t px-4 py-24 md:px-6">
                     <div data-reveal className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-8">
-                        <h2 className="text-3xl font-medium tracking-tight md:text-4xl">Mulai dari satu akun.</h2>
+                        <div className="flex flex-wrap items-center gap-x-10 gap-y-6">
+                            <Illustration className="size-48 md:size-64" />
+                            <h2 className="text-3xl font-medium tracking-tight md:text-4xl">Mulai dari satu akun.</h2>
+                        </div>
                         <div className="flex flex-wrap gap-3">
                             {!signedIn && (
                                 <Button asChild variant="outline" size="xl">

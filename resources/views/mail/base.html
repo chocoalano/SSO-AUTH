@@ -23,7 +23,7 @@
 {% block header %}
 <tr>
 <td style="padding: 0 0 32px; color: #171717; font-size: 22px; font-weight: 700; letter-spacing: -0.02em;">
-{% if mail_text %}<p>{{ app_name }}</p>{% else %}{{ app_name }}{% endif %}
+{% if mail_text %}<p>{{ app_name }}</p>{% else %}<img src="{{ mail_logo or app_url ~ "/apple-touch-icon.png" }}" width="36" height="36" alt="" style="margin-right: 10px; border-radius: 9px; vertical-align: middle;">{{ app_name }}{% endif %}
 </td>
 </tr>
 {% endblock %}

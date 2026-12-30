@@ -9,6 +9,8 @@ use crate::models::User;
 const CONFIRMED: &str = "superadmin_confirmed";
 const FRESH_SECONDS: i64 = 15 * 60;
 
+pub const CODE_NEEDED: &str = "Masukkan kode 6 angka terbaru dari aplikasi authenticator Anda.";
+
 #[laravel::input]
 struct Proof {
     code: Option<String>,
@@ -68,7 +70,7 @@ pub async fn confirm_superadmin_changes(
         };
 
         if !accepted {
-            invalid!(code => "Masukkan kode 6 angka terbaru dari aplikasi authenticator Anda.");
+            invalid!(code => CODE_NEEDED);
         }
         request
             .session()?

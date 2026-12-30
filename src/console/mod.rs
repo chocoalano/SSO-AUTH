@@ -2,6 +2,7 @@ mod admins;
 mod app_access;
 mod billing;
 mod inspire;
+mod panda;
 mod platform;
 mod sso;
 mod tenants;

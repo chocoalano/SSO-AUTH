@@ -6,6 +6,7 @@ import {
     CreditCard,
     Grid2x2,
     History,
+    KeyRound,
     LayoutDashboard,
     LogOut,
     Network,
@@ -17,7 +18,7 @@ import {
 import type { CSSProperties, ReactNode } from 'react';
 import { useEffect, useState } from 'react';
 
-import { Mark } from '@/components/brand';
+import { AppIcon } from '@/components/brand';
 import { initials } from '@/components/console/person';
 import { Notice } from '@/components/notice';
 import { SearchPalette } from '@/components/superadmin/search';
@@ -77,6 +78,7 @@ const sections = [
             { path: '/applications', label: 'Katalog aplikasi', icon: Grid2x2 },
             { path: '/clients', label: 'Klien SSO', icon: Network },
             { path: '/package', label: 'Paket sso-sas', icon: PackageOpen },
+            { path: '/panda-licenses', label: 'Panda Panel Key', icon: KeyRound },
         ],
     },
     {
@@ -139,9 +141,7 @@ export default function SuperadminLayout({ title, subtitle, parent, actions, chi
                             <SidebarMenuItem>
                                 <SidebarMenuButton size="lg" asChild>
                                     <Link href={root}>
-                                        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                                            <Mark className="size-5" />
-                                        </span>
+                                        <AppIcon />
                                         <span className="grid min-w-0 flex-1 text-left leading-tight">
                                             <span className="truncate font-semibold">{appName}</span>
                                             <span className="truncate text-xs">Panel superadmin</span>

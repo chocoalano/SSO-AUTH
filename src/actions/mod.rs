@@ -7,6 +7,8 @@ pub mod billing;
 pub mod catalog;
 pub mod oauth;
 pub mod oidc;
+pub mod panda_licenses;
+pub mod panda_signing;
 pub mod passkeys;
 pub mod platform;
 pub mod social;

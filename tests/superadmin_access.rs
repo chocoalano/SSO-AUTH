@@ -50,6 +50,7 @@ async fn nobody_else_learns_the_panel_exists_not_even_a_tenant_owner(app: Applic
         "/superadmin/billing".to_owned(),
         "/superadmin/security".to_owned(),
         "/superadmin/package".to_owned(),
+        "/superadmin/panda-licenses".to_owned(),
         "/superadmin/audit".to_owned(),
         "/superadmin/search?q=a".to_owned(),
     ] {

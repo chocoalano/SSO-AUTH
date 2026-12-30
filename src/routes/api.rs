@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::http::handlers::{
     app_access, app_access_revocations, app_billing, app_invoice_payments, app_invoice_status_checks, app_invoices,
-    apple_callbacks, midtrans_notifications, oauth_tokens, oauth_userinfo,
+    apple_callbacks, midtrans_notifications, oauth_tokens, oauth_userinfo, panda_license_checks,
 };
 
 pub fn routes(route: &mut Router) {
@@ -37,6 +37,10 @@ pub fn routes(route: &mut Router) {
     );
     route.get("/oauth/userinfo", oauth_userinfo::show);
     route.post("/oauth/userinfo", oauth_userinfo::show);
+    // Limited per key in the handler as well.
+    route
+        .post("/panda-panel/license-checks", panda_license_checks::store)
+        .middleware(Throttle::per_minute(120).bucket("panda-license-check"));
     route
         .post("/payments/midtrans/notification", midtrans_notifications::store)
         .middleware(Throttle::per_minute(300).bucket("midtrans-notification"));

@@ -56,10 +56,22 @@ interface ReasonProps {
     /** The error keys the form shows next to its own fields. */
     shown?: string[];
     autoFocus?: boolean;
+    /** The server wants a new code even within the quarter hour. */
+    everyTime?: boolean;
 }
 
 /** Why the change is made, and the authenticator code if the last proof has run out. */
-export function ReasonFields({ admin, reason, onReason, code, onCode, errors, shown = [], autoFocus }: ReasonProps) {
+export function ReasonFields({
+    admin,
+    reason,
+    onReason,
+    code,
+    onCode,
+    errors,
+    shown = [],
+    autoFocus,
+    everyTime,
+}: ReasonProps) {
     const other = Object.entries(errors).filter(([key]) => !['reason', 'code', ...shown].includes(key));
 
     return (
@@ -85,7 +97,7 @@ export function ReasonFields({ admin, reason, onReason, code, onCode, errors, sh
                 <FieldDescription>Dicatat di jejak audit bersama nama Anda. 5–255 karakter.</FieldDescription>
                 {errors.reason && <FieldError>{errors.reason}</FieldError>}
             </Field>
-            {!admin.confirmed && (
+            {(everyTime || !admin.confirmed) && (
                 <Field data-invalid={errors.code ? true : undefined} className="gap-2">
                     <FieldLabel htmlFor="code">Kode authenticator</FieldLabel>
                     <InputOTP id="code" maxLength={6} value={code} onChange={onCode} aria-invalid={!!errors.code}>
@@ -102,7 +114,9 @@ export function ReasonFields({ admin, reason, onReason, code, onCode, errors, sh
                         </InputOTPGroup>
                     </InputOTP>
                     <FieldDescription>
-                        Sekali dalam 15 menit. Setelah itu perubahan berikutnya tidak meminta kode lagi.
+                        {everyTime
+                            ? 'Selalu diminta untuk tindakan ini. Pakai kode yang belum pernah dipakai.'
+                            : 'Sekali dalam 15 menit. Setelah itu perubahan berikutnya tidak meminta kode lagi.'}
                     </FieldDescription>
                     {errors.code && <FieldError>{errors.code}</FieldError>}
                 </Field>
@@ -114,8 +128,8 @@ export function ReasonFields({ admin, reason, onReason, code, onCode, errors, sh
 /** The fields to send along with the change. */
 export const proof = (reason: string, code: string) => ({ reason, ...(code ? { code } : {}) });
 
-export const canSend = (admin: Admin, reason: string, code: string) =>
-    reason.trim().length >= 5 && (admin.confirmed || code.length === 6);
+export const canSend = (admin: Admin, reason: string, code: string, everyTime = false) =>
+    reason.trim().length >= 5 && ((admin.confirmed && !everyTime) || code.length === 6);
 
 interface DialogProps {
     admin: Admin;
@@ -130,6 +144,7 @@ interface DialogProps {
     destructive?: boolean;
     /** False while the extra fields are not filled in well enough to send. */
     ready?: boolean;
+    everyTime?: boolean;
     /** More fields above the reason. */
     children?: ReactNode;
 }
@@ -147,6 +162,7 @@ export function ChangeDialog({
     data = {},
     destructive,
     ready = true,
+    everyTime,
     children,
 }: DialogProps) {
     const { send, processing, errors, clear } = useChange();
@@ -186,6 +202,7 @@ export function ChangeDialog({
                         onCode={setCode}
                         errors={errors}
                         autoFocus
+                        everyTime={everyTime}
                     />
                     <DialogFooter>
                         <Button type="button" variant="outline" onClick={() => close(false)}>
@@ -194,7 +211,7 @@ export function ChangeDialog({
                         <Button
                             type="submit"
                             variant={destructive ? 'destructive' : 'default'}
-                            disabled={processing || !ready || !canSend(admin, reason, code)}
+                            disabled={processing || !ready || !canSend(admin, reason, code, everyTime)}
                         >
                             {processing ? <Spinner /> : <ShieldCheck />}
                             {action}

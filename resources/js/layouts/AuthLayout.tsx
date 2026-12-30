@@ -2,7 +2,7 @@ import { Head, Link, usePage } from '@inertiajs/react';
 import { Database, History, KeyRound, ShieldCheck } from 'lucide-react';
 import type { ReactNode } from 'react';
 
-import { Logo } from '@/components/brand';
+import { Illustration, Logo } from '@/components/brand';
 import { Notice } from '@/components/notice';
 import { ThemeToggle } from '@/components/theme';
 import { useAppName } from '@/hooks/use-app-name';
@@ -45,6 +45,8 @@ export default function AuthLayout({ title, subtitle, children, footer }: Props)
                 </Link>
 
                 <div className="max-w-md">
+                    {/* Only where the window is tall enough to still show the rest. */}
+                    <Illustration className="mb-6 -ml-4 hidden size-56 [@media(min-height:54rem)]:block" />
                     <p className="text-4xl leading-tight font-semibold tracking-tight">
                         Satu akun untuk seluruh perusahaan
                     </p>

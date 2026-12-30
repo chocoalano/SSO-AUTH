@@ -1,23 +1,16 @@
 //! OpenID Connect on top of the OAuth flow: signed statements about who signed in.
 
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use laravel::model::create;
 use laravel::prelude::*;
-use laravel::{str, task};
-use ring::rand::SystemRandom;
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_SHA256, RsaKeyPair, RsaPublicKeyComponents};
-use rsa::RsaPrivateKey;
-use rsa::pkcs8::EncodePrivateKey;
-use rsa::rand_core::OsRng;
+use laravel::str;
+use ring::signature::RSA_PKCS1_2048_8192_SHA256;
 use serde_json::{Map, Value, json};
 
 use crate::actions::oauth::ACCESS_TOKEN_MINUTES;
 use crate::models::{SigningKey, User};
-
-#[derive(Debug, thiserror::Error)]
-#[error("the signing key can't be used")]
-pub struct KeyError;
+use crate::support::jws;
 
 pub const SCOPES: [&str; 3] = ["openid", "profile", "email"];
 
@@ -107,24 +100,8 @@ pub async fn id_token(
 /// A compact RS256 JWT of the claims, with `kind` as its `typ`.
 pub async fn sign(kind: &str, claims: &Value) -> laravel::Result<String> {
     let key = current_key().await?;
-    let pair = key_pair(&key)?;
-    let header = json!({ "alg": "RS256", "typ": kind, "kid": key.kid });
-    let message = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(header.to_string()),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    );
 
-    let mut signature = vec![0; pair.public().modulus_len()];
-    pair.sign(
-        &RSA_PKCS1_SHA256,
-        &SystemRandom::new(),
-        message.as_bytes(),
-        &mut signature,
-    )
-    .map_err(|_| KeyError)?;
-
-    Ok(format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature)))
+    jws::sign(&key.private_key, &key.kid, kind, claims)
 }
 
 /// The claims of a token ESAS itself signed, however old it is.
@@ -143,7 +120,7 @@ pub async fn read_own(token: &str) -> laravel::Result<Option<Value>> {
     let Some(key) = SigningKey::first_where(SigningKey::kid.eq(&kid)).await? else {
         return Ok(None);
     };
-    let public = public_parts(&key)?;
+    let public = jws::public_parts(&key.private_key)?;
     let message = format!("{header}.{claims}");
     let is_ours = decode(signature).is_some_and(|signature| {
         public
@@ -162,7 +139,7 @@ pub async fn jwks() -> laravel::Result<Value> {
     let keys = keys
         .iter()
         .map(|key| {
-            let public = public_parts(key)?;
+            let public = jws::public_parts(&key.private_key)?;
 
             Ok(json!({
                 "kty": "RSA",
@@ -222,24 +199,9 @@ async fn newest_key() -> laravel::Result<Option<SigningKey>> {
 }
 
 async fn generate_key() -> laravel::Result<SigningKey> {
-    let private_key = task::spawn_blocking(|| -> laravel::Result<String> {
-        let key = RsaPrivateKey::new(&mut OsRng, 2048)?;
-
-        Ok(STANDARD.encode(key.to_pkcs8_der()?.as_bytes()))
-    })
-    .await??;
-
     create!(SigningKey {
         kid: str::random(24),
-        private_key: private_key,
+        private_key: jws::generate_key().await?,
     })
     .await
-}
-
-fn key_pair(key: &SigningKey) -> laravel::Result<RsaKeyPair> {
-    Ok(RsaKeyPair::from_pkcs8(&STANDARD.decode(&*key.private_key)?).map_err(|_| KeyError)?)
-}
-
-fn public_parts(key: &SigningKey) -> laravel::Result<RsaPublicKeyComponents<Vec<u8>>> {
-    Ok(RsaPublicKeyComponents::from(key_pair(key)?.public()))
 }

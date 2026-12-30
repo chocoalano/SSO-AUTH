@@ -1,15 +1,33 @@
 import { cn } from 'cn';
 import { useAppName } from '@/hooks/use-app-name';
 
-/** Four tiles for many applications behind one door. */
+/** The Garuda on its own, in the green made for the page's theme. */
 export function Mark({ className }: { className?: string }) {
     return (
-        <svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor" className={cn('size-7 shrink-0', className)}>
-            <rect x="2" y="2" width="9" height="9" rx="2.5" />
-            <rect x="13" y="2" width="9" height="9" rx="2.5" opacity="0.55" />
-            <rect x="2" y="13" width="9" height="9" rx="2.5" opacity="0.55" />
-            <rect x="13" y="13" width="9" height="9" rx="2.5" opacity="0.3" />
-        </svg>
+        <>
+            <img
+                src="/brand/garuda-mark-on-light.svg"
+                alt=""
+                className={cn('size-8 shrink-0 dark:hidden', className)}
+            />
+            <img
+                src="/brand/garuda-mark-on-dark.svg"
+                alt=""
+                className={cn('hidden size-8 shrink-0 dark:block', className)}
+            />
+        </>
+    );
+}
+
+/** The application's icon, which brings its own background. */
+export function AppIcon({ className }: { className?: string }) {
+    return <img src="/favicon.svg" alt="" className={cn('size-8 shrink-0', className)} />;
+}
+
+/** The brand's picture: the Garuda carrying the applications. */
+export function Illustration({ className }: { className?: string }) {
+    return (
+        <img src="/brand/garuda-emerald.webp" width={768} height={768} alt="" loading="lazy" className={className} />
     );
 }
 

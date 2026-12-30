@@ -18,7 +18,7 @@ import {
 import type { CSSProperties, ReactNode } from 'react';
 import { useEffect } from 'react';
 
-import { Mark } from '@/components/brand';
+import { AppIcon } from '@/components/brand';
 import type { ConsoleShell } from '@/components/console/types';
 import { initials } from '@/components/console/person';
 import { roleLabels, tenantStatusLabels } from '@/components/console/types';
@@ -392,9 +392,7 @@ function TenantSwitcher() {
                 <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                         <SidebarMenuButton size="lg" aria-label="Pilih tenant">
-                            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                                <Mark className="size-5" />
-                            </span>
+                            <AppIcon />
                             <span className="grid min-w-0 flex-1 text-left leading-tight">
                                 <span className="truncate font-semibold">
                                     {tenant ? tenant.name : `${appName} Console`}

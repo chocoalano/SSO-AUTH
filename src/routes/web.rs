@@ -124,6 +124,15 @@ pub fn routes(route: &mut Router) {
         .middleware(ensure_superadmin)
         .middleware(confirm_superadmin_changes)
         .group(platform);
+    route
+        .post(
+            "/superadmin/panda-licenses/{panda_license}/key-reveal",
+            superadmin::panda_license_key_reveals::store,
+        )
+        .middleware(Authenticate)
+        .middleware(RequireVerifiedEmail)
+        // Not behind `confirm_superadmin_changes`, which would use up the code it asks for itself.
+        .middleware(ensure_superadmin);
 
     route.get("/.well-known/openid-configuration", openid_configurations::show);
     route.get("/.well-known/jwks.json", openid_keys::index);
@@ -176,6 +185,24 @@ fn platform(route: &mut Router) {
     route.post("/clients/{oauth_client}/suspension", client_suspensions::store);
     route.delete("/clients/{oauth_client}/suspension", client_suspensions::destroy);
     route.post("/clients/{oauth_client}/test-notice", client_test_notices::store);
+
+    route.get("/panda-licenses", panda_licenses::index);
+    route.post("/panda-licenses", panda_licenses::store);
+    route.get("/panda-licenses/{panda_license}", panda_licenses::show);
+    route.put("/panda-licenses/{panda_license}", panda_licenses::update);
+    route.post(
+        "/panda-licenses/{panda_license}/extension",
+        panda_license_extensions::store,
+    );
+    route.post("/panda-licenses/{panda_license}/key", panda_license_keys::store);
+    route.post(
+        "/panda-licenses/{panda_license}/revocation",
+        panda_license_revocations::store,
+    );
+    route.delete(
+        "/panda-licenses/{panda_license}/revocation",
+        panda_license_revocations::destroy,
+    );
 
     route.get("/billing", billing::index);
     route.get("/package", package::show);
