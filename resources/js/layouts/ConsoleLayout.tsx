@@ -7,6 +7,7 @@ import {
     Grid2x2,
     History,
     House,
+    KeyRound,
     LayoutDashboard,
     LogOut,
     Plus,
@@ -92,13 +93,15 @@ const sections = [
 interface Props {
     title: string;
     subtitle?: string;
+    /** The page this one belongs to, when it isn't the start of the console. */
+    parent?: { label: string; href: string };
     actions?: ReactNode;
     /** Something on the page is still being prepared, so keep refreshing it. */
     busy?: boolean;
     children: ReactNode;
 }
 
-export default function ConsoleLayout({ title, subtitle, actions, busy = false, children }: Props) {
+export default function ConsoleLayout({ title, subtitle, parent, actions, busy = false, children }: Props) {
     const appName = useAppName();
     const { props, url } = usePage<{
         console: ConsoleShell;
@@ -108,7 +111,9 @@ export default function ConsoleLayout({ title, subtitle, actions, busy = false, 
     const { tenant, canManage } = props.console;
     const root = tenant ? `/t/${tenant.slug}` : '';
     const current = url.split('?')[0];
-    const problem = props.errors.application ?? props.errors.member ?? props.errors.tenant ?? props.errors.billing;
+    const { errors } = props;
+    const problem =
+        errors.application ?? errors.member ?? errors.tenant ?? errors.billing ?? errors.order ?? errors.refund;
     const preparing = tenant?.status === 'requested' || tenant?.status === 'provisioning';
     const { start, stop } = usePoll(3000, {}, { autoStart: false });
 
@@ -205,6 +210,18 @@ export default function ConsoleLayout({ title, subtitle, actions, busy = false, 
                                             </Link>
                                         </SidebarMenuButton>
                                     </SidebarMenuItem>
+                                    <SidebarMenuItem>
+                                        <SidebarMenuButton
+                                            asChild
+                                            isActive={current.startsWith('/panda-panel')}
+                                            tooltip="Panda Panel"
+                                        >
+                                            <Link href="/panda-panel">
+                                                <KeyRound />
+                                                <span>Panda Panel</span>
+                                            </Link>
+                                        </SidebarMenuButton>
+                                    </SidebarMenuItem>
                                 </SidebarMenu>
                             </SidebarGroup>
                         )}
@@ -270,6 +287,16 @@ export default function ConsoleLayout({ title, subtitle, actions, busy = false, 
                                     </BreadcrumbLink>
                                 </BreadcrumbItem>
                                 <BreadcrumbSeparator className="hidden sm:block" />
+                                {parent && (
+                                    <>
+                                        <BreadcrumbItem>
+                                            <BreadcrumbLink asChild>
+                                                <Link href={parent.href}>{parent.label}</Link>
+                                            </BreadcrumbLink>
+                                        </BreadcrumbItem>
+                                        <BreadcrumbSeparator />
+                                    </>
+                                )}
                                 <BreadcrumbItem>
                                     <BreadcrumbPage>{tenant && current === root ? 'Ringkasan' : title}</BreadcrumbPage>
                                 </BreadcrumbItem>

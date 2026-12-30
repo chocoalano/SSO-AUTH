@@ -1,8 +1,8 @@
 use laravel::prelude::*;
 
-use crate::actions::panda_licenses;
+use crate::actions::panda_licenses::{self, described};
 use crate::http::handlers::superadmin::Justification;
-use crate::http::handlers::superadmin::panda_licenses::{described, reveal};
+use crate::http::handlers::superadmin::panda_licenses::reveal;
 use crate::models::{AuditEvent, PandaLicense, User};
 
 /// Replaces the license's key.

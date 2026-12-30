@@ -8,7 +8,7 @@ use laravel::validation::invalid;
 use laravel::{mail, str, url};
 
 use crate::actions::oauth::fingerprint;
-use crate::actions::{access, accounts, applications, tenants};
+use crate::actions::{access, accounts, applications, panda_orders, panda_refunds, tenants};
 use crate::jobs::Notice;
 use crate::mail::EmailChangeLink;
 use crate::models::{AuditEvent, Membership, MembershipStatus, OauthConnection, Role, Tenant, TenantStatus, User};
@@ -179,6 +179,7 @@ pub async fn deletion_plan(user: &User) -> laravel::Result<DeletionPlan> {
 pub async fn delete(user: User) -> laravel::Result<()> {
     let subject = user.public_id.to_string();
     let email = user.email.clone();
+    let keeps_orders = panda_orders::has_paid(&user).await?;
     let connections: Vec<u64> = OauthConnection::query()
         .filter(OauthConnection::user_id.eq(user.id))
         .get()
@@ -187,7 +188,13 @@ pub async fn delete(user: User) -> laravel::Result<()> {
         .map(|connection| connection.oauth_client_id)
         .collect();
 
-    let closed = db::transaction(async |_| {
+    let (closed, unpaid) = db::transaction(async |_| {
+        panda_orders::lock_buyer(user.id).await?;
+        if panda_refunds::has_open(&user).await? {
+            invalid!(account => "Refund lisensi Panda Panel Anda belum selesai. Tunggu uangnya dikirim, atau tarik \
+                                 permintaannya dulu.");
+        }
+        let unpaid = panda_orders::close_of(&user).await?;
         let memberships = Membership::query()
             .filter(Membership::user_id.eq(Some(user.id)))
             .get()
@@ -234,9 +241,10 @@ pub async fn delete(user: User) -> laravel::Result<()> {
         .await?;
         user.clone().delete().await?;
 
-        Ok(closed)
+        Ok((closed, unpaid))
     })
     .await?;
+    panda_orders::call_off(&unpaid).await;
 
     // Closes the tenant databases to logins, on the queue that holds the credentials for it.
     for tenant in &closed {
@@ -247,8 +255,13 @@ pub async fn delete(user: User) -> laravel::Result<()> {
         &user,
         "Akun dihapus",
         &format!(
-            "Akun {} Anda dan data pribadi di dalamnya sudah dihapus.",
-            laravel::config().app.name
+            "Akun {} Anda dan data pribadi di dalamnya sudah dihapus.{}",
+            laravel::config().app.name,
+            if keeps_orders {
+                " Catatan pembelian Panda Panel, dengan nama dan email Anda, disimpan sebagai bukti transaksi."
+            } else {
+                ""
+            }
         ),
     )
     .await?;

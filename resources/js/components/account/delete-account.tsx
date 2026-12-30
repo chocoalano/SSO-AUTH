@@ -19,6 +19,10 @@ import {
 export interface Deletion {
     blockedBy: string[];
     closing: string[];
+    /** How many running Panda Panel licenses nobody will manage any more. */
+    licenses: number;
+    /** Whether any were bought, which stays on record. */
+    purchases: boolean;
 }
 
 export function DeleteAccount({ deletion, hasPassword }: { deletion: Deletion; hasPassword: boolean }) {
@@ -43,13 +47,13 @@ export function DeleteAccount({ deletion, hasPassword }: { deletion: Deletion; h
                         Buat password dulu lewat “Lupa password” untuk bisa menghapus akun.
                     </p>
                 )}
-                <div>{!blocked && hasPassword && <ConfirmDeletion closing={deletion.closing} />}</div>
+                <div>{!blocked && hasPassword && <ConfirmDeletion deletion={deletion} />}</div>
             </CardContent>
         </Card>
     );
 }
 
-function ConfirmDeletion({ closing }: { closing: string[] }) {
+function ConfirmDeletion({ deletion: { closing, licenses, purchases } }: { deletion: Deletion }) {
     const [open, setOpen] = useState(false);
 
     return (
@@ -67,6 +71,16 @@ function ConfirmDeletion({ closing }: { closing: string[] }) {
                 {closing.length > 0 && (
                     <Notice tone="warning">
                         {closing.join(', ')} tidak punya anggota lain, sehingga ikut ditutup.
+                    </Notice>
+                )}
+                {licenses > 0 && (
+                    <Notice tone="warning">
+                        {licenses} lisensi Panda Panel tetap berlaku sampai habis, tetapi tidak bisa Anda urus lagi.
+                    </Notice>
+                )}
+                {purchases && (
+                    <Notice>
+                        Catatan pembelian Panda Panel, dengan nama dan email Anda, disimpan sebagai bukti transaksi.
                     </Notice>
                 )}
                 <Form action="/account" method="delete" noValidate resetOnError className="grid gap-4">

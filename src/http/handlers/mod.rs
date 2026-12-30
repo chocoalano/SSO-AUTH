@@ -35,6 +35,7 @@ pub mod oauth_tokens;
 pub mod oauth_userinfo;
 pub mod openid_configurations;
 pub mod openid_keys;
+pub mod panda;
 pub mod panda_license_checks;
 pub mod passkey_sessions;
 pub mod password_reset_links;

@@ -1,96 +1,15 @@
 import { useState } from 'react';
 
+import { EDITIONS, PeriodField } from '@/components/panda/license';
+import type { Edition, License } from '@/components/panda/license';
 import { ReasonFields, canSend, proof, useChange } from '@/components/superadmin/change';
 import type { Admin } from '@/components/superadmin/types';
-import { StatusBadge } from '@/components/status-badge';
 import { Button } from '@/components/ui/button';
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Spinner } from '@/components/ui/spinner';
-
-export type Edition = 'single' | 'saas';
-
-export interface License {
-    id: number;
-    edition: Edition;
-    holderName: string;
-    holderEmail: string;
-    domain: string | null;
-    keyHint: string;
-    standing: 'active' | 'expired' | 'revoked';
-    startsAt: string;
-    endsAt: string;
-    revokedAt: string | null;
-    lastCheckedAt: string | null;
-    lastCheckedHost: string | null;
-    lastCheckedVersion: string | null;
-    mismatchedAt: string | null;
-    mismatchedHost: string | null;
-}
-
-export const EDITIONS: Record<Edition, { label: string; hint: string }> = {
-    single: { label: 'Single', hint: 'Untuk satu usaha. Panel yang dibagi per tenant tidak termasuk.' },
-    saas: { label: 'SaaS (tenant)', hint: 'Untuk aplikasi yang panelnya dibagi per tenant.' },
-};
-
-export const ENV_NAME = 'PANDA_PANEL_LICENSE_KEY';
-
-/** Whole days until the license ends, by the server's clock. */
-export const daysLeft = (license: License, now: number) =>
-    Math.max(0, Math.ceil((Date.parse(license.endsAt) / 1000 - now) / 86_400));
-
-export function StandingBadge({ license, now }: { license: License; now: number }) {
-    if (license.standing === 'revoked') {
-        return <StatusBadge tone="neutral">Dicabut</StatusBadge>;
-    }
-    if (license.standing === 'expired') {
-        return <StatusBadge tone="danger">Habis</StatusBadge>;
-    }
-
-    const days = daysLeft(license, now);
-
-    return days <= 14 ? (
-        <StatusBadge tone="warning">Habis {days} hari lagi</StatusBadge>
-    ) : (
-        <StatusBadge tone="success">Berlaku</StatusBadge>
-    );
-}
-
-export function PeriodField({
-    periods,
-    months,
-    onMonths,
-    hint,
-    error,
-}: {
-    periods: number[];
-    months: string;
-    onMonths: (months: string) => void;
-    hint: string;
-    error?: string;
-}) {
-    return (
-        <Field data-invalid={error ? true : undefined} className="gap-2">
-            <FieldLabel htmlFor="license-months">Lama langganan</FieldLabel>
-            <Select value={months} onValueChange={onMonths}>
-                <SelectTrigger id="license-months" className="w-full">
-                    <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                    {periods.map((period) => (
-                        <SelectItem key={period} value={String(period)}>
-                            {period} bulan
-                        </SelectItem>
-                    ))}
-                </SelectContent>
-            </Select>
-            <FieldDescription>{hint}</FieldDescription>
-            {error && <FieldError>{error}</FieldError>}
-        </Field>
-    );
-}
 
 interface LicenseFormProps {
     admin: Admin;
@@ -162,7 +81,10 @@ function LicenseForm({ admin, license, periods, onClose }: LicenseFormProps & { 
                         holder_name: name,
                         holder_email: email,
                         domain,
-                        ...(license ? {} : { months: Number(months) }),
+                        ...(license
+                            ? // So that a form opened before the buyer changed these can't undo it.
+                              { seen_edition: license.edition, seen_domain: license.domain ?? '' }
+                            : { months: Number(months) }),
                         ...proof(reason, otp),
                     },
                     onClose,

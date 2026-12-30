@@ -1,8 +1,9 @@
 use laravel::prelude::*;
 use laravel::validation::{ValidRequest, invalid};
 
+use crate::actions::panda_licenses::described;
 use crate::actions::two_factor;
-use crate::http::handlers::superadmin::panda_licenses::{described, reveal};
+use crate::http::handlers::superadmin::panda_licenses::reveal;
 use crate::http::middleware::CODE_NEEDED;
 use crate::models::{AuditEvent, PandaLicense, User};
 

@@ -1,13 +1,14 @@
 use laravel::prelude::*;
 
-use crate::actions::panda_licenses;
-use crate::http::handlers::superadmin::panda_licenses::described;
+use crate::actions::panda_licenses::{self, described};
 use crate::models::{AuditEvent, PandaLicense, User};
 
 #[laravel::input]
 #[validate(authenticated)]
 pub struct Extension {
-    months: i64,
+    months: Option<i64>,
+    /// Instead of months, to make up for time in which a paid license didn't work.
+    days: Option<i64>,
     #[validate(
         required.message("Tulis alasannya."),
         min_length(5).message("Alasan paling sedikit :min karakter."),
@@ -21,7 +22,19 @@ pub async fn store(
     panda_license: PandaLicense,
     Valid(extension): Valid<Extension>,
 ) -> laravel::Result<Redirect> {
-    let license = panda_licenses::extend(panda_license, extension.months).await?;
+    let (license, added) = match extension.days {
+        Some(days) => (
+            panda_licenses::compensate(panda_license, days).await?,
+            format!("{days} hari"),
+        ),
+        None => {
+            let months = extension.months.unwrap_or_default();
+            (
+                panda_licenses::extend(panda_license, months).await?,
+                format!("{months} bulan"),
+            )
+        }
+    };
     AuditEvent::record_admin(
         &admin,
         None,
@@ -31,5 +44,5 @@ pub async fn store(
     )
     .await?;
 
-    Ok(Redirect::back().with("status", format!("Diperpanjang {} bulan.", extension.months)))
+    Ok(Redirect::back().with("status", format!("Diperpanjang {added}.")))
 }

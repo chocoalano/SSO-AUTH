@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::actions::tenants;
 use crate::config::billing::Billing;
-use crate::midtrans;
+use crate::midtrans::{self, Outcome};
 use crate::models::{
     AppPrice, AuditEvent, BusinessApp, Invoice, InvoiceLine, InvoiceStatus, OauthClient, Subscription,
     SubscriptionPeriod, Tenant, TenantApplication, User,
@@ -21,7 +21,7 @@ use crate::support::catalog::Catalog;
 pub const GRACE_DAYS: i64 = 7;
 pub const PERIODS: [i64; 4] = [1, 3, 6, 12];
 /// Midtrans gives a payment page a day.
-const INVOICE_HOURS: i64 = 24;
+pub const INVOICE_HOURS: i64 = 24;
 
 /// How an application stands with one tenant.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -448,48 +448,30 @@ pub async fn payment_page(
 }
 
 /// Asks Midtrans how an invoice stands and applies the answer. Every way of learning about a
-/// payment comes through here, so nothing a browser or a notification says is taken on trust.
+/// payment comes through here.
 pub async fn sync(invoice: &Invoice) -> laravel::Result<()> {
-    let answer = midtrans::status(&invoice.number).await.map_err(|error| {
-        tracing::warn!(%error, invoice = invoice.number, "couldn't check a payment");
-        laravel::abort(502)
-    })?;
+    let outcome = midtrans::outcome(&invoice.number, invoice.amount)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, invoice = invoice.number, "couldn't check a payment");
+            laravel::abort(502)
+        })?;
 
-    let Some(answer) = answer else {
-        if invoice.created_at < laravel::now().minus(INVOICE_HOURS.hours()).timestamp() {
-            close(invoice, InvoiceStatus::Expired).await?;
+    match outcome {
+        Outcome::Paid { method } => settle(invoice, method.as_deref()).await,
+        Outcome::Expired => close(invoice, InvoiceStatus::Expired).await,
+        Outcome::Failed => close(invoice, InvoiceStatus::Failed).await,
+        Outcome::Reversed { .. } => reverse(invoice).await,
+        Outcome::NotStarted if invoice.created_at < laravel::now().minus(INVOICE_HOURS.hours()).timestamp() => {
+            close(invoice, InvoiceStatus::Expired).await
         }
+        Outcome::Mismatched { .. } => {
+            tracing::warn!(invoice = invoice.number, "a payment doesn't match its invoice");
 
-        return Ok(());
-    };
-
-    if !matches_invoice(invoice, &answer) {
-        tracing::warn!(invoice = invoice.number, "a payment doesn't match its invoice");
-
-        return Ok(());
+            Ok(())
+        }
+        Outcome::NotStarted | Outcome::Waiting => Ok(()),
     }
-
-    let accepted = answer["fraud_status"].as_str().is_none_or(|fraud| fraud == "accept");
-    match answer["transaction_status"].as_str().unwrap_or_default() {
-        "settlement" | "capture" if accepted => settle(invoice, answer["payment_type"].as_str()).await,
-        "expire" => close(invoice, InvoiceStatus::Expired).await,
-        "deny" | "cancel" | "failure" => close(invoice, InvoiceStatus::Failed).await,
-        "refund" | "partial_refund" | "chargeback" | "partial_chargeback" => reverse(invoice).await,
-        _ => Ok(()),
-    }
-}
-
-fn matches_invoice(invoice: &Invoice, answer: &Value) -> bool {
-    let amount = answer["gross_amount"]
-        .as_str()
-        .and_then(|amount| amount.split('.').next())
-        .and_then(|amount| amount.parse::<i64>().ok());
-    let merchant = match (midtrans::merchant(), answer["merchant_id"].as_str()) {
-        (Some(expected), Some(actual)) => expected == actual,
-        _ => true,
-    };
-
-    amount == Some(invoice.amount) && merchant
 }
 
 /// Marks the invoice paid and adds its months, once however often we hear of the payment.

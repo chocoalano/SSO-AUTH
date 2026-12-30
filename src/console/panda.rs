@@ -1,6 +1,6 @@
 use laravel::console::{Console, command};
 
-use crate::actions::panda_signing;
+use crate::actions::{panda_licenses, panda_orders, panda_signing};
 use crate::models::KeyRole;
 use crate::support::jws;
 
@@ -42,6 +42,24 @@ async fn rotate_key(console: &mut Console) -> laravel::Result<()> {
     console.warn(
         "Rilis package dengan keluaran panda:public-keys yang baru. Package lama tidak mengenal kunci cadangan ini.",
     );
+
+    Ok(())
+}
+
+/// Ask Midtrans about Panda Panel payments that no notification told us about.
+#[command("panda:sync-orders")]
+async fn sync_orders(console: &mut Console) -> laravel::Result<()> {
+    let checked = panda_orders::reconcile().await?;
+    console.line(format!("{checked} tagihan Panda Panel diperiksa."));
+
+    Ok(())
+}
+
+/// Remind holders whose Panda Panel license ends in 14, 7 or 1 days.
+#[command("panda:remind")]
+async fn remind(console: &mut Console) -> laravel::Result<()> {
+    let reminded = panda_licenses::remind().await?;
+    console.line(format!("{reminded} pemegang lisensi diingatkan."));
 
     Ok(())
 }

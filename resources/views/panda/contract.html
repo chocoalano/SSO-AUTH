@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kontrak lisensi Panda Panel {{ order.number }}</title>
+<style>
+body { margin: 0 auto; max-width: 44rem; padding: 2rem 1.25rem; color: #171717; font: 15px/1.6 system-ui, sans-serif; }
+h1 { font-size: 1.5rem; line-height: 1.25; }
+h2 { margin-top: 2rem; font-size: 1.05rem; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: .45rem 0; border-bottom: 1px solid #e5e5e5; text-align: left; vertical-align: top; }
+.facts th { width: 38%; font-weight: 400; color: #525252; }
+@media print { body { padding: 0; } h2 { break-after: avoid; } }
+</style>
+</head>
+<body>
+<h1>Kontrak lisensi Panda Panel</h1>
+<table class="facts">
+<tr><th>Nomor pesanan</th><td>{{ order.number }}</td></tr>
+<tr><th>Tanggal</th><td>{{ order.date }}</td></tr>
+<tr><th>Pembeli</th><td>{{ order.buyer_name }}<br>{{ order.buyer_email }}</td></tr>
+<tr><th>Pesanan</th><td>{{ order.description }}</td></tr>
+<tr><th>Domain production</th><td>{{ order.domain }}</td></tr>
+<tr><th>Jumlah</th><td>{{ order.amount }}</td></tr>
+<tr><th>Pembayaran</th><td>{{ order.payment }}</td></tr>
+{% if order.sandbox %}<tr><th>Catatan</th><td>Pesanan uji coba. Tidak ada uang yang berpindah.</td></tr>{% endif %}
+</table>
+<h1>Syarat dan ketentuan</h1>
+<p>Disetujui pembeli saat membuat pesanan ini.</p>
+{{ terms|safe }}
+</body>
+</html>

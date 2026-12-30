@@ -4,26 +4,36 @@ import { useState } from 'react';
 
 import { Stat, Stats } from '@/components/console/stat';
 import { shortDate } from '@/components/console/time';
+import { Notice } from '@/components/notice';
+import { EDITIONS, StandingBadge } from '@/components/panda/license';
+import type { License, Refund } from '@/components/panda/license';
 import { ListToolbar, PageFooter, useServerFilter } from '@/components/superadmin/list';
-import { EDITIONS, LicenseSheet, StandingBadge } from '@/components/superadmin/panda-license';
-import type { License } from '@/components/superadmin/panda-license';
+import { LicenseSheet } from '@/components/superadmin/panda-license';
+import { OrderList } from '@/components/superadmin/panda-orders';
+import type { ReviewedOrder } from '@/components/superadmin/panda-orders';
 import { Blank } from '@/components/superadmin/parts';
 import type { Admin, Paginated } from '@/components/superadmin/types';
 import { StatusBadge } from '@/components/status-badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import SuperadminLayout from '@/layouts/SuperadminLayout';
 
 interface Props {
     admin: Admin;
     licenses: Paginated<License>;
+    /** The licenses on this page that were paid for with play money. */
+    trials: number[];
     counts: { all: number; active: number; ending: number; expired: number; revoked: number };
+    /** Payments that could not be applied by themselves. */
+    reviews: ReviewedOrder[];
+    /** The ones that still have to be sent. */
+    refunds: (Refund & { id: number; panda_license_id: number })[];
     periods: number[];
     filters: { q: string | null; status: string | null };
 }
 
-export default function PandaLicenses({ admin, licenses, counts, periods, filters }: Props) {
+export default function PandaLicenses({ admin, licenses, trials, counts, reviews, refunds, periods, filters }: Props) {
     const [adding, setAdding] = useState(false);
     const state = useServerFilter('/superadmin/panda-licenses', 'status', filters);
 
@@ -56,6 +66,38 @@ export default function PandaLicenses({ admin, licenses, counts, periods, filter
                     />
                     <Stat label="Dicabut" value={counts.revoked} icon={Ban} hint="Dihentikan superadmin" />
                 </Stats>
+
+                {refunds.length > 0 && (
+                    <Notice tone="warning" title={`${refunds.length} refund menunggu`}>
+                        <ul className="grid gap-1">
+                            {refunds.map((refund) => (
+                                <li key={refund.id}>
+                                    <Link
+                                        href={`/superadmin/panda-licenses/${refund.panda_license_id}`}
+                                        className="underline underline-offset-4"
+                                    >
+                                        Lisensi #{refund.panda_license_id}
+                                    </Link>{' '}
+                                    dari {refund.buyer_email}, diajukan {shortDate(refund.created_at)}
+                                </li>
+                            ))}
+                        </ul>
+                    </Notice>
+                )}
+
+                {reviews.length > 0 && (
+                    <Card>
+                        <CardHeader>
+                            <CardTitle>Pembayaran perlu ditinjau</CardTitle>
+                            <CardDescription>
+                                Uangnya masuk atau kembali, tetapi lisensinya belum disesuaikan.
+                            </CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                            <OrderList admin={admin} orders={reviews} />
+                        </CardContent>
+                    </Card>
+                )}
 
                 <ListToolbar
                     state={state}
@@ -91,7 +133,10 @@ export default function PandaLicenses({ admin, licenses, counts, periods, filter
                                         <TableHead className="hidden lg:table-cell">Key</TableHead>
                                         <TableHead>Status</TableHead>
                                         <TableHead className="hidden text-right sm:table-cell">Sampai</TableHead>
-                                        <TableHead className="hidden pr-4 text-right xl:table-cell">Dicek</TableHead>
+                                        <TableHead className="hidden text-right xl:table-cell">Dicek</TableHead>
+                                        <TableHead className="pr-4">
+                                            <span className="sr-only">Buka</span>
+                                        </TableHead>
                                     </TableRow>
                                 </TableHeader>
                                 <TableBody>
@@ -124,6 +169,9 @@ export default function PandaLicenses({ admin, licenses, counts, periods, filter
                                             <TableCell>
                                                 <div className="flex flex-wrap gap-1.5">
                                                     <StandingBadge license={license} now={admin.now} />
+                                                    {trials.includes(license.id) && (
+                                                        <StatusBadge tone="neutral">Uji coba</StatusBadge>
+                                                    )}
                                                     {license.mismatchedAt && (
                                                         <StatusBadge tone="warning">Dipakai di domain lain</StatusBadge>
                                                     )}
@@ -132,8 +180,18 @@ export default function PandaLicenses({ admin, licenses, counts, periods, filter
                                             <TableCell className="hidden text-right tabular-nums sm:table-cell">
                                                 {shortDate(license.endsAt)}
                                             </TableCell>
-                                            <TableCell className="hidden pr-4 text-right text-muted-foreground xl:table-cell">
+                                            <TableCell className="hidden text-right text-muted-foreground xl:table-cell">
                                                 {license.lastCheckedAt ? shortDate(license.lastCheckedAt) : 'Belum'}
+                                            </TableCell>
+                                            <TableCell className="pr-4 text-right">
+                                                <Button asChild variant="outline" size="sm">
+                                                    <Link
+                                                        href={`/superadmin/panda-licenses/${license.id}`}
+                                                        aria-label={`Lihat lisensi ${license.holderName}`}
+                                                    >
+                                                        Lihat
+                                                    </Link>
+                                                </Button>
                                             </TableCell>
                                         </TableRow>
                                     ))}

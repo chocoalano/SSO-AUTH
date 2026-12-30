@@ -1,38 +1,45 @@
-import { usePage } from '@inertiajs/react';
+import { Link, usePage } from '@inertiajs/react';
 import { Ban, CalendarPlus, CircleCheck, Eye, Pencil, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 
 import { Notice } from '@/components/notice';
+import { EDITIONS, ENV_NAME, PeriodField, StandingBadge, daysLeft } from '@/components/panda/license';
+import type { License, Refund } from '@/components/panda/license';
+import type { Order } from '@/components/panda/order';
 import { Change, ChangeDialog } from '@/components/superadmin/change';
 import { CodeBlock } from '@/components/superadmin/code';
-import {
-    EDITIONS,
-    ENV_NAME,
-    LicenseSheet,
-    PeriodField,
-    StandingBadge,
-    daysLeft,
-} from '@/components/superadmin/panda-license';
-import type { License } from '@/components/superadmin/panda-license';
+import { LicenseSheet } from '@/components/superadmin/panda-license';
+import { OrderList, RefundPanel } from '@/components/superadmin/panda-orders';
+import type { BankAccount } from '@/components/superadmin/panda-orders';
 import { Fact, Facts, Timeline, when } from '@/components/superadmin/parts';
 import type { Admin, EventRow } from '@/components/superadmin/types';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Field, FieldDescription, FieldLabel } from '@/components/ui/field';
+import { Input } from '@/components/ui/input';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import SuperadminLayout from '@/layouts/SuperadminLayout';
 
 interface Props {
     admin: Admin;
     license: License;
+    /** The account that looks after it, once its holder has opened it. */
+    owner: { id: number; name: string; email: string } | null;
+    orders: Order[];
+    refund: Refund | null;
+    destination: BankAccount | null;
     history: EventRow[];
     periods: number[];
 }
 
-export default function PandaLicense({ admin, license, history, periods }: Props) {
+export default function PandaLicense({ admin, license, owner, orders, refund, destination, history, periods }: Props) {
     /** Only right after the key was made or asked for. */
     const { licenseKey } = usePage().flash;
     const [editing, setEditing] = useState(false);
     const [extending, setExtending] = useState(false);
+    const [unit, setUnit] = useState<'months' | 'days'>('months');
     const [months, setMonths] = useState('12');
+    const [days, setDays] = useState('');
     const path = `/superadmin/panda-licenses/${license.id}`;
 
     return (
@@ -49,7 +56,9 @@ export default function PandaLicense({ admin, license, history, periods }: Props
                         variant="outline"
                         size="sm"
                         onClick={() => {
+                            setUnit('months');
                             setMonths('12');
+                            setDays('');
                             setExtending(true);
                         }}
                     >
@@ -117,6 +126,8 @@ export default function PandaLicense({ admin, license, history, periods }: Props
                     </Notice>
                 )}
 
+                {refund && <RefundPanel admin={admin} path={path} refund={refund} destination={destination} />}
+
                 <div className="grid gap-6 lg:grid-cols-2">
                     <Card>
                         <CardHeader>
@@ -130,6 +141,18 @@ export default function PandaLicense({ admin, license, history, periods }: Props
                                 </Fact>
                                 <Fact label="Varian">{EDITIONS[license.edition].label}</Fact>
                                 <Fact label="Email pemegang">{license.holderEmail}</Fact>
+                                <Fact label="Akun yang mengurus">
+                                    {owner ? (
+                                        <Link
+                                            href={`/superadmin/users/${owner.id}`}
+                                            className="underline underline-offset-4"
+                                        >
+                                            {owner.name}
+                                        </Link>
+                                    ) : (
+                                        'Belum ada'
+                                    )}
+                                </Fact>
                                 <Fact label="Mulai">{when(license.startsAt)}</Fact>
                                 <Fact label="Berlaku sampai">{when(license.endsAt)}</Fact>
                                 <Fact label="Domain production">{license.domain ?? '—'}</Fact>
@@ -170,6 +193,18 @@ export default function PandaLicense({ admin, license, history, periods }: Props
                     </Card>
                 </div>
 
+                {orders.length > 0 && (
+                    <Card>
+                        <CardHeader>
+                            <CardTitle>Tagihan</CardTitle>
+                            <CardDescription>Yang dibuat pembeli untuk lisensi ini.</CardDescription>
+                        </CardHeader>
+                        <CardContent>
+                            <OrderList admin={admin} orders={orders} />
+                        </CardContent>
+                    </Card>
+                )}
+
                 <Card>
                     <CardHeader>
                         <CardTitle>Riwayat</CardTitle>
@@ -191,18 +226,42 @@ export default function PandaLicense({ admin, license, history, periods }: Props
                 action="Perpanjang"
                 method="post"
                 url={`${path}/extension`}
-                data={{ months: Number(months) }}
+                data={unit === 'days' ? { days: Number(days) } : { months: Number(months) }}
+                ready={unit === 'months' || (Number(days) >= 1 && Number(days) <= 90)}
             >
-                <PeriodField
-                    periods={periods}
-                    months={months}
-                    onMonths={setMonths}
-                    hint={
-                        daysLeft(license, admin.now) === 0
-                            ? 'Dihitung dari hari ini, karena masa berlakunya sudah habis.'
-                            : `Ditambahkan setelah ${when(license.endsAt)}.`
-                    }
-                />
+                <Tabs value={unit} onValueChange={(value) => setUnit(value as typeof unit)} className="gap-4">
+                    <TabsList className="w-full">
+                        <TabsTrigger value="months">Per bulan</TabsTrigger>
+                        <TabsTrigger value="days">Per hari</TabsTrigger>
+                    </TabsList>
+                    <TabsContent value="months">
+                        <PeriodField
+                            periods={periods}
+                            months={months}
+                            onMonths={setMonths}
+                            hint={
+                                daysLeft(license, admin.now) === 0
+                                    ? 'Dihitung dari hari ini, karena masa berlakunya sudah habis.'
+                                    : `Ditambahkan setelah ${when(license.endsAt)}.`
+                            }
+                        />
+                    </TabsContent>
+                    <TabsContent value="days">
+                        <Field className="gap-2">
+                            <FieldLabel htmlFor="license-days">Jumlah hari</FieldLabel>
+                            <Input
+                                id="license-days"
+                                inputMode="numeric"
+                                value={days}
+                                onChange={(event) => setDays(event.target.value.replace(/\D/g, ''))}
+                                placeholder="1 sampai 90"
+                            />
+                            <FieldDescription>
+                                Pengganti waktu saat panel pembeli terkunci karena gangguan di pihak kita.
+                            </FieldDescription>
+                        </Field>
+                    </TabsContent>
+                </Tabs>
             </ChangeDialog>
         </SuperadminLayout>
     );

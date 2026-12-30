@@ -114,6 +114,7 @@ fn a_domain_is_kept_as_its_bare_name() {
         ("https://WWW.Toko.id:8443/admin?x=1", "toko.id"),
         (" Admin.Toko.id. ", "admin.toko.id"),
         ("http://toko-maju.co.id", "toko-maju.co.id"),
+        ("toko.vercel.app", "toko.vercel.app"),
     ] {
         assert_eq!(panda_licenses::domain_of(typed).as_deref(), Some(kept), "{typed}");
     }
@@ -132,6 +133,11 @@ fn a_domain_is_kept_as_its_bare_name() {
         "www.id",
         "htps://toko.id",
         "foo://127.0.0.1",
+        // Shared by many owners, so a license for one would cover them all.
+        "co.id",
+        "www.my.id",
+        "vercel.app",
+        "github.io",
     ] {
         assert_eq!(panda_licenses::domain_of(refused), None, "{refused}");
     }

@@ -8,7 +8,7 @@ use crate::http::handlers::{
     audit_events, billing, branches, companies, company_archives, email_verifications, employee_activation_sessions,
     employee_activations, install_plans, invitations, invoice_payments, invoice_status_checks, invoices,
     member_applications, member_suspensions, members, oauth_authorizations, oauth_logouts, oauth_reauthentications,
-    openid_configurations, openid_keys, passkey_sessions, password_reset_links, password_resets, recovery_codes,
+    openid_configurations, openid_keys, panda, passkey_sessions, password_reset_links, password_resets, recovery_codes,
     registrations, sessions, social_accounts, social_logins, social_registrations, tenant_applications,
     tenant_provisionings, tenants, two_factor_challenges, two_factor_confirmations, two_factors, welcome,
 };
@@ -108,6 +108,13 @@ pub fn routes(route: &mut Router) {
             route.post("/account/two-factor/recovery-codes", recovery_codes::store);
         });
 
+    route.get("/panda-panel/terms", panda::terms::show);
+    route
+        .prefix("/panda-panel")
+        .middleware(Authenticate)
+        .middleware(RequireVerifiedEmail)
+        .group(panda_panel);
+
     route
         .prefix("/t/{tenant:slug}")
         .middleware(Authenticate)
@@ -146,6 +153,39 @@ pub fn routes(route: &mut Router) {
     route
         .fallback(async || laravel::abort(404))
         .without_middleware::<PreventRequestForgery>();
+}
+
+/// Where developers buy licenses for the Panda Panel package.
+fn panda_panel(route: &mut Router) {
+    use panda::*;
+
+    route.get("/", licenses::index);
+    route.get("/orders/create", orders::create);
+    route
+        .post("/orders", orders::store)
+        .middleware(Throttle::per_minute(10).bucket("panda-order"));
+    route.get("/orders/{order}", orders::show);
+    route.get("/orders/{order}/contract", order_contracts::show);
+    route
+        .post("/orders/{order}/payment", order_payments::store)
+        .middleware(Throttle::per_minute(10).bucket("panda-payment"));
+    route
+        .post("/orders/{order}/status", order_status_checks::store)
+        .middleware(Throttle::per_minute(10).bucket("panda-status"));
+
+    route.get("/licenses/{panda_license}", licenses::show);
+    route
+        .post("/licenses/{panda_license}/renewals", license_renewals::store)
+        .middleware(Throttle::per_minute(10).bucket("panda-order"));
+    route
+        .post("/licenses/{panda_license}/upgrade", license_upgrades::store)
+        .middleware(Throttle::per_minute(10).bucket("panda-order"));
+    route.put("/licenses/{panda_license}/domain", license_domains::update);
+    route.post("/licenses/{panda_license}/key", license_keys::store);
+    route.post("/licenses/{panda_license}/key-reveal", license_key_reveals::store);
+    route.post("/licenses/{panda_license}/refund", license_refunds::store);
+    route.put("/licenses/{panda_license}/refund", license_refunds::update);
+    route.delete("/licenses/{panda_license}/refund", license_refunds::destroy);
 }
 
 /// The platform operator's pages.
@@ -203,6 +243,23 @@ fn platform(route: &mut Router) {
         "/panda-licenses/{panda_license}/revocation",
         panda_license_revocations::destroy,
     );
+    route.post(
+        "/panda-licenses/{panda_license}/refund/processing",
+        panda_refund_processings::store,
+    );
+    route.delete(
+        "/panda-licenses/{panda_license}/refund/processing",
+        panda_refund_processings::destroy,
+    );
+    route.post(
+        "/panda-licenses/{panda_license}/refund/completion",
+        panda_refund_completions::store,
+    );
+    route.post(
+        "/panda-licenses/{panda_license}/refund/rejection",
+        panda_refund_rejections::store,
+    );
+    route.post("/panda-orders/{order}/review", panda_order_reviews::store);
 
     route.get("/billing", billing::index);
     route.get("/package", package::show);

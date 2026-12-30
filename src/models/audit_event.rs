@@ -69,6 +69,18 @@ impl AuditEvent {
         Ok(())
     }
 
+    /// Something that happened to what a person holds themselves, outside any tenant.
+    pub async fn record_own(user_id: Option<u64>, action: &str, target: impl Into<String>) -> laravel::Result<()> {
+        create!(AuditEvent {
+            user_id: user_id,
+            action: action,
+            target: Some(target.into()),
+        })
+        .await?;
+
+        Ok(())
+    }
+
     /// A change the platform's operator made from the command line.
     pub async fn record_operator(tenant: &Tenant, action: &str) -> laravel::Result<()> {
         Self::record_system(tenant, action, tenant.name.clone()).await

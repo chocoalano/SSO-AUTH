@@ -85,3 +85,16 @@ pub struct EmailChangeLink {
     pub name: String,
     pub url: String,
 }
+
+/// Something about a Panda Panel license or a payment for one.
+#[derive(Mailable)]
+#[mail(subject = "{headline}")]
+pub struct PandaNotice {
+    pub app_name: String,
+    pub headline: String,
+    pub name: String,
+    pub detail: String,
+    /// What the button says.
+    pub action: String,
+    pub url: String,
+}

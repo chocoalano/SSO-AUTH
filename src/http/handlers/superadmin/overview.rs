@@ -3,12 +3,12 @@ use laravel::prelude::*;
 use laravel::time::{Dates, ToSpan};
 use serde_json::{Value, json};
 
-use crate::actions::platform;
+use crate::actions::{panda_orders, panda_refunds, platform};
 use crate::http::handlers::superadmin::billing::revenue_per_month;
 use crate::http::handlers::superadmin::{deliveries_per_day, event_rows, events_per_day, shell, tally};
 use crate::models::{
-    AuditEvent, NotificationDelivery, OauthClient, OauthToken, SigningKey, Tenant, TenantApplication, TenantStatus,
-    User,
+    AuditEvent, NotificationDelivery, OauthClient, OauthToken, PandaOrder, PandaRefund, SigningKey, Tenant,
+    TenantApplication, TenantStatus, User,
 };
 use crate::support::catalog::Catalog;
 
@@ -136,6 +136,29 @@ async fn attention(failed_tenants: usize) -> laravel::Result<Vec<Value>> {
             format!("{failed_tenants} tenant gagal disiapkan"),
             "Buka tenant untuk melihat sebabnya dan mengulanginya.",
             Some("/superadmin/tenants?status=failed"),
+        );
+    }
+    let refunds = PandaRefund::query().filter(panda_refunds::is_open()).count().await?;
+    if refunds > 0 {
+        add(
+            "panda-refunds",
+            "warning",
+            format!("{refunds} refund Panda Panel menunggu"),
+            "Uangnya perlu dikirim paling lama 7 hari kerja sejak diajukan.",
+            Some("/superadmin/panda-licenses"),
+        );
+    }
+    let reviews = PandaOrder::query()
+        .filter(panda_orders::awaits_review())
+        .count()
+        .await?;
+    if reviews > 0 {
+        add(
+            "panda-reviews",
+            "danger",
+            format!("{reviews} pembayaran Panda Panel perlu ditinjau"),
+            "Uangnya masuk atau kembali, tetapi lisensinya tidak bisa disesuaikan otomatis.",
+            Some("/superadmin/panda-licenses"),
         );
     }
     let undelivered = NotificationDelivery::query()

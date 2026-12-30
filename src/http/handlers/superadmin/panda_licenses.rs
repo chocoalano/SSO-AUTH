@@ -1,19 +1,17 @@
-use laravel::crypt;
 use laravel::db::col;
 use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use laravel::time::{Dates, ToSpan};
 use laravel::validation::invalid;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::actions::billing::PERIODS;
-use crate::actions::panda_licenses::{self, Details};
+use crate::actions::panda_licenses::{self, CHANGED_MEANWHILE, Details, described};
+use crate::actions::{panda_orders, panda_refunds};
+use crate::http::handlers::panda::{self, domain_from, license_row, order_row, revealing};
 use crate::http::handlers::superadmin::{event_rows, shell};
-use crate::models::{AuditEvent, Edition, PandaLicense, User};
-
-/// The session entry carrying a license key to the one page that shows it, encrypted: sessions may
-/// be kept in a table as they are.
-const KEY: &str = "panda_license_key";
+use crate::http::middleware::can_encrypt_history;
+use crate::models::{AuditEvent, Edition, PandaLicense, PandaOrder, PandaRefund, RefundStatus, User};
 
 /// How close to its end a license is listed as ending.
 const ENDING_DAYS: i64 = 14;
@@ -44,6 +42,9 @@ pub struct LicenseForm {
     domain: Option<String>,
     /// Only read when issuing: later on a license is extended instead.
     months: Option<i64>,
+    /// What the form was opened with, so that a stale one can't undo what the buyer did since.
+    seen_edition: Option<Edition>,
+    seen_domain: Option<String>,
     #[validate(
         required.message("Tulis alasannya."),
         min_length(5).message("Alasan paling sedikit :min karakter."),
@@ -57,14 +58,7 @@ impl LicenseForm {
         let Some(edition) = self.edition else {
             invalid!(edition => "Pilih varian lisensinya.");
         };
-        let domain = match self.domain.as_deref().map(str::trim).filter(|typed| !typed.is_empty()) {
-            Some(typed) => match panda_licenses::domain_of(typed) {
-                Some(domain) => Some(domain),
-                None => invalid!(domain => "Tulis nama domain production, misalnya tokomaju.id. Alamat IP dan \
-                                            domain lokal tidak bisa dipakai."),
-            },
-            None => None,
-        };
+        let domain = domain_from(self.domain.as_deref())?;
 
         Ok(Details {
             edition,
@@ -75,36 +69,16 @@ impl LicenseForm {
     }
 }
 
-/// How a license is named in the audit trail, which keeps its number through a change of holder.
-pub fn described(license: &PandaLicense) -> String {
-    format!("{} · #{}", license.holder_name, license.id)
-}
-
 /// The license's page, showing the key this once.
 pub fn reveal(license: &PandaLicense, key: &str, status: &str) -> laravel::Result<Redirect> {
-    Ok(Redirect::to(format!("/superadmin/panda-licenses/{}", license.id))
-        .with("status", status)
-        .with(KEY, crypt::encrypt_string(key)?))
+    panda::reveal(format!("/superadmin/panda-licenses/{}", license.id), key, status)
 }
 
-fn summary(license: &PandaLicense) -> Value {
-    json!({
-        "id": license.id,
-        "holderName": license.holder_name,
-        "holderEmail": license.holder_email,
-        "domain": license.domain,
-        "keyHint": license.key_hint,
-        "edition": license.edition,
-        "standing": license.standing(),
-        "startsAt": license.starts_at,
-        "endsAt": license.ends_at,
-        "revokedAt": license.revoked_at,
-        "lastCheckedAt": license.last_checked_at,
-        "lastCheckedHost": license.last_checked_host,
-        "lastCheckedVersion": license.last_checked_version,
-        "mismatchedAt": license.mismatched_at,
-        "mismatchedHost": license.mismatched_host,
-    })
+/// The refund being asked for on a license, or a `404`, and how the audit trail names it.
+pub async fn open_refund(license: &PandaLicense) -> laravel::Result<(PandaRefund, String)> {
+    let refund = panda_refunds::open_for(license.id).await?.or_abort(404)?;
+
+    Ok((refund, described(license)))
 }
 
 pub async fn index(
@@ -138,6 +112,17 @@ pub async fn index(
         .await?
         .with_query_string();
 
+    // To be revoked before anything is sold for real.
+    let trials = PandaOrder::query()
+        .filter(
+            PandaOrder::panda_license_id.is_in(page.items().iter().map(|license| Some(license.id)))
+                & PandaOrder::paid_at.is_not_null()
+                & PandaOrder::sandbox.eq(true),
+        )
+        .get()
+        .await?;
+    let trials: Vec<_> = trials.iter().filter_map(|order| order.panda_license_id).collect();
+
     let counts = json!({
         "all": PandaLicense::query().count().await?,
         "active": PandaLicense::query().filter(active()).count().await?,
@@ -146,12 +131,35 @@ pub async fn index(
         "revoked": PandaLicense::query().filter(PandaLicense::revoked_at.is_not_null()).count().await?,
     });
 
+    let awaiting = PandaOrder::query()
+        .filter(panda_orders::awaits_review())
+        .order_by(PandaOrder::id.asc())
+        .get()
+        .await?;
+    let mut reviews = Vec::new();
+    for order in &awaiting {
+        let mut row = order_row(order);
+        if order.panda_license_id.is_none() {
+            let licenses = panda_orders::licenses_for(order).await?;
+            row["candidates"] = licenses.iter().map(license_row).collect();
+        }
+        reviews.push(row);
+    }
+    let refunds = PandaRefund::query()
+        .filter(panda_refunds::is_open())
+        .order_by(PandaRefund::id.asc())
+        .get()
+        .await?;
+
     Ok(inertia::render(
         "superadmin/PandaLicenses",
         props! {
             admin => shell(&admin, &session),
-            licenses => page.map(|license| summary(&license)),
+            licenses => page.map(|license| license_row(&license)),
+            trials => trials,
             counts => counts,
+            reviews => reviews,
+            refunds => refunds,
             periods => PERIODS,
             filters => json!({ "q": listing.q, "status": listing.status }),
         },
@@ -181,26 +189,43 @@ pub async fn show(
     panda_license: PandaLicense,
 ) -> laravel::Result<Page> {
     let history = AuditEvent::query()
-        .filter(col("action").like("admin_panda_license_%") & col("target").like(format!("% · #{}", panda_license.id)))
+        .filter(col("action").like("%panda_%") & col("target").like(format!("% · #{}", panda_license.id)))
         .order_by(AuditEvent::id.desc())
         .limit(10)
         .get()
         .await?;
+    let owner = match panda_license.user_id {
+        Some(user_id) => User::find(user_id).await?,
+        None => None,
+    };
+    let orders = PandaOrder::query()
+        .filter(PandaOrder::panda_license_id.eq(Some(panda_license.id)))
+        .order_by(PandaOrder::id.desc())
+        .get()
+        .await?;
+    let refund = panda_refunds::open_for(panda_license.id).await?;
+    // Only once the buyer can't change it any more.
+    let destination = refund
+        .as_ref()
+        .filter(|refund| refund.status == RefundStatus::Processing)
+        .and_then(panda_refunds::destination);
+
     let page = inertia::render(
         "superadmin/PandaLicense",
         props! {
             admin => shell(&admin, &session),
-            license => summary(&panda_license),
+            license => license_row(&panda_license),
+            owner => owner.map(|owner| json!({ "id": owner.id, "name": owner.name, "email": owner.email })),
+            orders => orders.iter().map(order_row).collect::<Vec<_>>(),
+            refund => refund,
+            destination => destination,
             history => event_rows(&history).await?,
             periods => PERIODS,
         },
-    );
+    )
+    .encrypt_history(can_encrypt_history());
 
-    // Not a prop: the browser keeps those in its history, where Back would show the key again.
-    Ok(match session.get::<String>(KEY) {
-        Some(encrypted) => page.flash("licenseKey", crypt::decrypt_string(&encrypted)?),
-        None => page,
-    })
+    revealing(page, &session)
 }
 
 pub async fn update(
@@ -208,7 +233,15 @@ pub async fn update(
     panda_license: PandaLicense,
     Valid(form): Valid<LicenseForm>,
 ) -> laravel::Result<Redirect> {
-    let license = panda_licenses::change(panda_license, form.details()?).await?;
+    let details = form.details()?;
+    if let Some(seen) = form.seen_edition {
+        let seen_domain = form.seen_domain.as_deref().filter(|domain| !domain.is_empty());
+        if seen != panda_license.edition || seen_domain != panda_license.domain.as_deref() {
+            invalid!(edition => CHANGED_MEANWHILE);
+        }
+    }
+
+    let license = panda_licenses::change(panda_license, details).await?;
     AuditEvent::record_admin(
         &admin,
         None,

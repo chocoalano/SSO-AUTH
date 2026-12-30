@@ -114,7 +114,17 @@ pub fn configure() -> ApplicationBuilder {
         .with_envs([
             ("BILLING_PAYMENTS_ENABLED", "false"),
             ("MIDTRANS_IS_PRODUCTION", "false"),
+            ("PANDA_SALES_OPEN", "false"),
         ])
+        .with_envs(
+            [
+                "PANDA_SELLER_NAME",
+                "PANDA_SELLER_ADDRESS",
+                "PANDA_SELLER_EMAIL",
+                "PANDA_SELLER_PHONE",
+            ]
+            .map(|name| (name, "")),
+        )
         .with_envs(["MIDTRANS_SERVER_KEY", "MIDTRANS_MERCHANT"].map(|name| (name, "")))
         .with_env("TENANCY_PREFIX", prefix.clone())
         .with_env("TENANCY_BACKUP_PATH", backups.clone())

@@ -7,10 +7,14 @@ use laravel::time::Timestamp;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::actions::{account_lifecycle, accounts, applications, social, tenants as tenant_actions, two_factor};
+use crate::actions::{
+    account_lifecycle, accounts, applications, panda_licenses, panda_orders, social, tenants as tenant_actions,
+    two_factor,
+};
 use crate::http::handlers::tenants;
+use crate::http::middleware::can_encrypt_history;
 use crate::jobs::Notice;
-use crate::models::{Membership, MembershipStatus, Passkey, Tenant, TenantStatus, User};
+use crate::models::{Membership, MembershipStatus, Passkey, Standing, Tenant, TenantStatus, User};
 use crate::social::{self as providers, Choice};
 use crate::support::totp;
 
@@ -52,6 +56,10 @@ struct Setup {
 struct Deletion {
     blocked_by: Vec<String>,
     closing: Vec<String>,
+    /// How many running Panda Panel licenses nobody will manage any more.
+    licenses: usize,
+    /// Whether they bought any, which stays on record.
+    purchases: bool,
 }
 
 #[derive(Serialize)]
@@ -100,6 +108,12 @@ pub async fn show(Authenticated(user): Authenticated<User>, session: Session) ->
     let deletion = Deletion {
         blocked_by: names(plan.blocked_by),
         closing: names(plan.closing),
+        licenses: panda_licenses::owned_by(&user)
+            .await?
+            .iter()
+            .filter(|license| license.standing() == Standing::Active)
+            .count(),
+        purchases: panda_orders::has_paid(&user).await?,
     };
 
     // The page can carry secrets, so the browser must not keep it readable in its history.
@@ -123,7 +137,7 @@ pub async fn show(Authenticated(user): Authenticated<User>, session: Session) ->
             user => user,
         },
     )
-    .encrypt_history(true))
+    .encrypt_history(can_encrypt_history()))
 }
 
 /// What this person may open, organization by organization, signed in to it before or not.

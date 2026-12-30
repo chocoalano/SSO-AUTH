@@ -1,0 +1,72 @@
+{#- The body of the terms. Its rendered text is stored with every order, so any change to it is a new version. -#}
+<h2>1. Para pihak</h2>
+<p>Syarat ini berlaku antara penjual dan pembeli lisensi Panda Panel.</p>
+<ul>
+<li>Penjual: {{ seller.name }}</li>
+<li>Alamat: {{ seller.address }}</li>
+<li>Email: {{ seller.email }}</li>
+<li>Telepon: {{ seller.phone }}</li>
+<li>Pembeli: pemilik akun yang membuat pesanan, dengan nama dan email yang tercantum di pesanan itu.</li>
+</ul>
+
+<h2>2. Yang dibeli</h2>
+<p>Panda Panel adalah package untuk aplikasi Laravel. Pembeli mendapat hak memakainya selama masa berlaku lisensi, lewat satu key yang dipasang di aplikasinya. Hak cipta atas Panda Panel tetap pada penjual.</p>
+<ul>
+<li>Satu lisensi berlaku untuk satu domain production beserta semua subdomainnya. Pemakaian di komputer pengembang dan di lingkungan uji tidak memerlukan lisensi.</li>
+<li>Varian Single tidak mencakup panel yang dibagi per tenant.</li>
+<li>Varian SaaS mencakup panel yang dibagi per tenant, termasuk domain milik tenant di aplikasi yang sama.</li>
+</ul>
+
+<h2>3. Harga dan pembayaran</h2>
+<table>
+<thead><tr><th>Varian</th><th>Per bulan</th></tr></thead>
+<tbody>
+<tr><td>Single</td><td>{{ prices.single }}</td></tr>
+<tr><td>SaaS</td><td>{{ prices.saas }}</td></tr>
+</tbody>
+</table>
+<ul>
+<li>Lisensi dibeli untuk 1, 3, 6, atau 12 bulan. Harganya adalah harga per bulan dikali jumlah bulan.</li>
+<li>Jumlah yang tertera di pesanan adalah jumlah yang dibayar. Tidak ada biaya tambahan dari penjual.</li>
+<li>Pembayaran dilakukan lewat Midtrans. Pesanan yang belum dibayar batal sendiri setelah {{ order_hours }} jam.</li>
+<li>Naik dari Single ke SaaS di tengah masa berlaku dibayar sebesar selisih harga untuk sisa masanya. Tanggal berakhirnya tidak berubah.</li>
+</ul>
+
+<h2>4. Masa berlaku</h2>
+<ul>
+<li>Masa berlaku dimulai saat pembayaran diterima dan berakhir pada tanggal yang tertera di halaman lisensi.</li>
+<li>Lisensi tidak diperpanjang sendiri dan tidak ada tagihan otomatis. Pengingat dikirim lewat email 14, 7, dan 1 hari sebelum berakhir.</li>
+<li>Tidak ada masa tenggang. Setelah berakhir, panel di domain production terkunci sampai lisensi diperpanjang.</li>
+<li>Yang terkunci hanya halaman panel. Data pembeli, perintah di server, dan bagian lain aplikasi pembeli tetap berjalan.</li>
+</ul>
+
+<h2>5. Pengecekan lisensi</h2>
+<ul>
+<li>Di production, Panda Panel menghubungi server penjual sekitar sekali sehari untuk memastikan lisensi masih berlaku. Yang dikirim hanya key, nama domain, dan versi package.</li>
+<li>Bila server penjual tidak bisa dihubungi, panel tetap terbuka sampai izin terakhirnya habis, paling lama 14 hari dan tidak melewati akhir masa berlaku.</li>
+<li>Bila gangguan di pihak penjual sampai mengunci panel yang lisensinya masih berlaku, pembeli dapat melaporkannya dan masa berlakunya ditambah selama panel itu terkunci. Ini tidak mengurangi hak pembeli atas ganti rugi menurut undang-undang.</li>
+</ul>
+
+<h2>6. Key dan domain</h2>
+<ul>
+<li>Pembeli menjaga kerahasiaan key dan tidak membagikannya. Key yang bocor dapat diganti sendiri di halaman lisensi.</li>
+<li>Pembeli dapat mengganti domain sendiri. Setelah key dipakai di suatu domain, penggantian berikutnya paling cepat {{ domain_days }} hari kemudian, dan kembali ke domain sebelumnya paling cepat {{ return_days }} hari setelah meninggalkannya.</li>
+<li>Pembeli dilarang merusak, melewati, atau menonaktifkan pengecekan lisensi. Penjual dapat mencabut lisensi yang dipakai dengan melanggar syarat ini, setelah memberi tahu pembeli lewat email dan memberi kesempatan menjelaskan.</li>
+</ul>
+
+<h2>7. Pengembalian dana</h2>
+<ul>
+<li>Dalam {{ refund_days }} hari sejak pembelian lisensi dibayar, pembeli dapat meminta seluruh uangnya kembali tanpa alasan. Hak ini berlaku satu kali untuk setiap pembeli.</li>
+<li>Setelah itu, atau untuk permintaan berikutnya, pembeli dapat meminta pengembalian dana bila Panda Panel cacat atau tidak sesuai dengan yang dijanjikan, dengan menjelaskan masalahnya.</li>
+<li>Permintaan diajukan di halaman lisensi. Uang yang disetujui dikirim ke rekening pembeli, atau lewat cara bayar asalnya, paling lama 7 hari kerja sejak permintaan diajukan.</li>
+<li>Lisensi dicabut setelah uangnya dikembalikan.</li>
+</ul>
+
+<h2>8. Data pribadi</h2>
+<p>Penjual menyimpan nama, email, domain, dan riwayat pembayaran pembeli untuk menjalankan lisensi dan sebagai bukti transaksi. Rekening tujuan pengembalian dana dihapus setelah pengembaliannya selesai. Data kartu dan rekening pembayaran diproses oleh Midtrans dan tidak disimpan penjual.</p>
+
+<h2>9. Perubahan syarat</h2>
+<p>Pesanan mengikuti syarat yang disetujui saat pesanan itu dibuat, dan salinannya dapat diunduh dari halaman pesanan. Syarat baru hanya berlaku untuk pesanan berikutnya.</p>
+
+<h2>10. Hukum dan sengketa</h2>
+<p>Syarat ini tunduk pada hukum Republik Indonesia. Perselisihan diselesaikan lebih dulu dengan musyawarah. Bila tidak selesai dalam 30 hari, pembeli dapat membawanya ke Badan Penyelesaian Sengketa Konsumen atau pengadilan yang berwenang.</p>

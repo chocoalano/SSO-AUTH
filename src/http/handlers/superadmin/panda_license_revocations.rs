@@ -1,8 +1,7 @@
 use laravel::prelude::*;
 
-use crate::actions::panda_licenses;
+use crate::actions::panda_licenses::{self, described};
 use crate::http::handlers::superadmin::Justification;
-use crate::http::handlers::superadmin::panda_licenses::described;
 use crate::models::{AuditEvent, PandaLicense, User};
 
 pub async fn store(

@@ -69,6 +69,10 @@ pub fn configure() -> ApplicationBuilder {
                     .append(ensure_account_is_active);
             });
         })
+        .with_errors(|errors, _| {
+            // Where a refund goes. A form that didn't pass would leave it readable in the session.
+            errors.dont_flash(["bank", "account_number", "account_holder"]);
+        })
 }
 
 pub fn create() -> Application {

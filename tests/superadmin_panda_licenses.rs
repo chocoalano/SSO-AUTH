@@ -1,6 +1,9 @@
 use app::actions::panda_licenses::{self, Details};
-use app::models::{AuditEvent, Edition, PandaLicense, Standing, User};
+use app::actions::panda_orders::{self, Purchase};
+use app::actions::{panda_refunds, panda_terms};
+use app::models::{AuditEvent, BankAccount, Edition, InvoiceStatus, PandaLicense, PandaOrder, Review, Standing, User};
 use app::support::totp;
+use laravel::http::client;
 use laravel::testing::TestResponse;
 use laravel::testing::prelude::*;
 use laravel::time::{Dates, ToSpan};
@@ -360,6 +363,235 @@ async fn nobody_but_a_superadmin_reaches_any_of_it(app: Application) -> laravel:
 
     let untouched = PandaLicense::find_or_fail(license.id).await?;
     assert_eq!(untouched.updated_at, license.updated_at);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_form_opened_before_the_buyer_upgraded_is_refused(app: Application) -> laravel::Result<()> {
+    let admin = superadmin().await?;
+    let (mut license, _) = license("Toko Maju", "tokomaju.id").await?;
+    let form = json!({
+        "edition": "single", "holder_name": "Toko Maju Jaya", "holder_email": "admin@tokomaju.id",
+        "domain": "tokomaju.id", "seen_edition": "single", "seen_domain": "tokomaju.id", "reason": "ganti nama",
+    });
+    laravel::model::update!(license { edition: Edition::Saas }).await?;
+
+    let put = async |body: Value| {
+        app.put(page_of(&license))
+            .acting_as(&admin)
+            .with_session(fresh())
+            .json(body)
+            .await
+    };
+    put(form.clone()).await.assert_invalid(&["edition"]);
+    assert_eq!(PandaLicense::find_or_fail(license.id).await?.edition, Edition::Saas);
+
+    let mut current = form;
+    current["edition"] = json!("saas");
+    current["seen_edition"] = json!("saas");
+    put(current).await.assert_redirect();
+    assert_eq!(
+        PandaLicense::find_or_fail(license.id).await?.holder_name,
+        "Toko Maju Jaya"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn time_lost_to_an_outage_is_given_back_in_days(app: Application) -> laravel::Result<()> {
+    let admin = superadmin().await?;
+    let (license, _) = license("Toko Maju", "tokomaju.id").await?;
+    let path = format!("{}/extension", page_of(&license));
+
+    for days in [0, 91] {
+        post(&app, &admin, &path, json!({ "days": days, "reason": "server mati" }))
+            .await
+            .assert_invalid(&["days"]);
+    }
+    post(&app, &admin, &path, json!({ "days": 3, "reason": "server mati" }))
+        .await
+        .assert_redirect();
+
+    assert_eq!(
+        PandaLicense::find_or_fail(license.id).await?.ends_at,
+        license.ends_at.plus(3_i64.days())
+    );
+
+    Ok(())
+}
+
+fn selling() -> Application {
+    app::testing::configure()
+        .with_env("PAYMENT_PROVIDER", "midtrans")
+        .with_env("MIDTRANS_SERVER_KEY", "SB-Mid-server-test")
+        .create()
+}
+
+async fn paid_license(user: &User) -> laravel::Result<(PandaLicense, PandaOrder)> {
+    let wanted = Purchase {
+        edition: Edition::Single,
+        domain: Some("tokomaju.id".to_owned()),
+        name: "Toko Maju".to_owned(),
+        months: 1,
+    };
+    let order = panda_orders::purchase(user, wanted, &panda_terms::current().await?).await?;
+    let _midtrans = client::fake().with(
+        "api.sandbox.midtrans.com/v2/*/status",
+        json!({ "status_code": "200", "gross_amount": "1000000.00", "transaction_status": "settlement" }),
+    );
+    panda_orders::sync(&order).await?;
+    let order = PandaOrder::find_or_fail(order.id).await?;
+
+    Ok((
+        PandaLicense::find_or_fail(order.panda_license_id.expect("a license")).await?,
+        order,
+    ))
+}
+
+#[laravel::test(app = selling)]
+async fn a_refund_is_worked_through(app: Application) -> laravel::Result<()> {
+    let admin = superadmin().await?;
+    let buyer = User::factory().create().await?;
+    let buyer = User::find_or_fail(buyer.id).await?;
+    let (license, _) = paid_license(&buyer).await?;
+    let account = BankAccount {
+        bank: "BCA".to_owned(),
+        number: "5550001234".to_owned(),
+        holder: "Budi".to_owned(),
+    };
+    panda_refunds::request(&buyer, &license, &account, None).await?;
+    let page = page_of(&license);
+    let why = || json!({ "reason": "permintaan pembeli" });
+    let look = async || app.get(&page).acting_as(&admin).with_session(fresh()).await;
+
+    app.get("/superadmin")
+        .acting_as(&admin)
+        .with_session(fresh())
+        .await
+        .assert_see("1 refund Panda Panel menunggu");
+    look()
+        .await
+        .assert_dont_see("5550001234")
+        .assert_inertia()
+        .equals("refund.status", "requested");
+    app.post(format!("{page}/refund/processing"))
+        .acting_as(&buyer)
+        .json(why())
+        .await
+        .assert_not_found();
+    post(&app, &admin, &format!("{page}/refund/completion"), why())
+        .await
+        .assert_invalid(&["refund"]);
+    post(&app, &admin, &format!("{page}/refund/processing"), why())
+        .await
+        .assert_redirect();
+    look().await.assert_inertia().equals("destination.number", "5550001234");
+    post(&app, &admin, &format!("{page}/refund/rejection"), why())
+        .await
+        .assert_invalid(&["refund"]);
+    app.delete(format!("{page}/refund/processing"))
+        .acting_as(&admin)
+        .with_session(fresh())
+        .json(why())
+        .await
+        .assert_redirect();
+    post(&app, &admin, &format!("{page}/refund/processing"), why())
+        .await
+        .assert_redirect();
+    post(&app, &admin, &format!("{page}/refund/completion"), why())
+        .await
+        .assert_redirect();
+
+    assert_eq!(
+        PandaLicense::find_or_fail(license.id).await?.standing(),
+        Standing::Revoked
+    );
+    assert_eq!(last_action(&license).await?.0, "admin_panda_refund_completed");
+    for event in AuditEvent::query().get().await? {
+        assert!(!event.target.unwrap_or_default().contains("5550001234"));
+    }
+    look().await.assert_dont_see("5550001234");
+
+    Ok(())
+}
+
+#[laravel::test(app = selling)]
+async fn a_payment_that_did_not_fit_is_taken_off_the_list(app: Application) -> laravel::Result<()> {
+    let admin = superadmin().await?;
+    let buyer = User::factory().create().await?;
+    let (license, mut order) = paid_license(&buyer).await?;
+    laravel::model::update!(order {
+        review: Some(Review::Changed)
+    })
+    .await?;
+    let path = format!("/superadmin/panda-orders/{}/review", order.number);
+
+    app.get(LIST)
+        .acting_as(&admin)
+        .with_session(fresh())
+        .await
+        .assert_inertia()
+        .equals("reviews.0.number", order.number.as_str())
+        .equals("trials", json!([license.id]));
+    app.get("/superadmin")
+        .acting_as(&admin)
+        .with_session(fresh())
+        .await
+        .assert_see("1 pembayaran Panda Panel perlu ditinjau");
+    app.post(&path)
+        .acting_as(&buyer)
+        .json(json!({ "resolution": "handled", "reason": "mencoba" }))
+        .await
+        .assert_not_found();
+    post(&app, &admin, &path, json!({ "reason": "sudah dikirim" }))
+        .await
+        .assert_invalid(&["resolution"]);
+    post(
+        &app,
+        &admin,
+        &path,
+        json!({ "resolution": "returned", "reason": "sudah dikirim" }),
+    )
+    .await
+    .assert_redirect();
+
+    let order = PandaOrder::find_or_fail(order.id).await?;
+    assert_eq!((order.status, order.review), (InvoiceStatus::Refunded, None));
+    assert_eq!(last_action(&license).await?.0, "admin_panda_order_returned");
+
+    Ok(())
+}
+
+#[laravel::test(app = selling)]
+async fn a_payment_without_a_license_is_put_on_one(app: Application) -> laravel::Result<()> {
+    let admin = superadmin().await?;
+    let buyer = User::factory().create().await?;
+    let (license, mut order) = paid_license(&buyer).await?;
+    laravel::model::update!(order {
+        panda_license_id: None,
+        review: Some(Review::Duplicate)
+    })
+    .await?;
+    let path = format!("/superadmin/panda-orders/{}/review", order.number);
+
+    app.get(LIST)
+        .acting_as(&admin)
+        .with_session(fresh())
+        .await
+        .assert_inertia()
+        .equals("reviews.0.candidates.0.id", license.id);
+    let mut form = json!({ "resolution": "handled", "reason": "lisensinya diperpanjang" });
+    post(&app, &admin, &path, form.clone())
+        .await
+        .assert_invalid(&["license"]);
+    form["license"] = json!(license.id);
+    post(&app, &admin, &path, form).await.assert_redirect();
+
+    let order = PandaOrder::find_or_fail(order.id).await?;
+    assert_eq!((order.panda_license_id, order.review), (Some(license.id), None));
+    assert_eq!(last_action(&license).await?.0, "admin_panda_order_handled");
 
     Ok(())
 }

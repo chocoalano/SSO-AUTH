@@ -1,0 +1,10 @@
+{% extends "mail.base" %}
+{% from "mail.base" import button %}
+
+{% block content %}
+    <h1>{{ headline }}</h1>
+    <p>Halo {{ name }},</p>
+    <p>{{ detail }}</p>
+
+    {{ button(action, url, "Masuk dengan akun yang Anda pakai untuk membeli") }}
+{% endblock %}
