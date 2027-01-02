@@ -21,7 +21,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Textarea } from '@/components/ui/textarea';
 
 type Method = 'post' | 'put' | 'delete';
-type Payload = Record<string, string | number | boolean | string[]>;
+type Payload = Record<string, string | number | boolean | string[] | Record<string, string>>;
 type Errors = Record<string, string>;
 
 /** Sends one change to the server with its reason, and says what went wrong. */
@@ -58,6 +58,8 @@ interface ReasonProps {
     autoFocus?: boolean;
     /** The server wants a new code even within the quarter hour. */
     everyTime?: boolean;
+    /** How long the reason may be, when the change asks for more than the usual 5 to 255 characters. */
+    reasonLength?: [number, number];
 }
 
 /** Why the change is made, and the authenticator code if the last proof has run out. */
@@ -71,6 +73,7 @@ export function ReasonFields({
     shown = [],
     autoFocus,
     everyTime,
+    reasonLength = [5, 255],
 }: ReasonProps) {
     const other = Object.entries(errors).filter(([key]) => !['reason', 'code', ...shown].includes(key));
 
@@ -92,9 +95,11 @@ export function ReasonFields({
                     aria-invalid={errors.reason ? true : undefined}
                     autoFocus={autoFocus}
                     placeholder="Mengapa perubahan ini dilakukan?"
-                    maxLength={255}
+                    maxLength={reasonLength[1]}
                 />
-                <FieldDescription>Dicatat di jejak audit bersama nama Anda. 5–255 karakter.</FieldDescription>
+                <FieldDescription>
+                    Dicatat di jejak audit bersama nama Anda. {reasonLength[0]}–{reasonLength[1]} karakter.
+                </FieldDescription>
                 {errors.reason && <FieldError>{errors.reason}</FieldError>}
             </Field>
             {(everyTime || !admin.confirmed) && (
@@ -128,8 +133,8 @@ export function ReasonFields({
 /** The fields to send along with the change. */
 export const proof = (reason: string, code: string) => ({ reason, ...(code ? { code } : {}) });
 
-export const canSend = (admin: Admin, reason: string, code: string, everyTime = false) =>
-    reason.trim().length >= 5 && ((admin.confirmed && !everyTime) || code.length === 6);
+export const canSend = (admin: Admin, reason: string, code: string, everyTime = false, shortest = 5) =>
+    reason.trim().length >= shortest && ((admin.confirmed && !everyTime) || code.length === 6);
 
 interface DialogProps {
     admin: Admin;
@@ -145,6 +150,7 @@ interface DialogProps {
     /** False while the extra fields are not filled in well enough to send. */
     ready?: boolean;
     everyTime?: boolean;
+    reasonLength?: [number, number];
     /** More fields above the reason. */
     children?: ReactNode;
 }
@@ -163,6 +169,7 @@ export function ChangeDialog({
     destructive,
     ready = true,
     everyTime,
+    reasonLength,
     children,
 }: DialogProps) {
     const { send, processing, errors, clear } = useChange();
@@ -203,6 +210,7 @@ export function ChangeDialog({
                         errors={errors}
                         autoFocus
                         everyTime={everyTime}
+                        reasonLength={reasonLength}
                     />
                     <DialogFooter>
                         <Button type="button" variant="outline" onClick={() => close(false)}>
@@ -211,7 +219,9 @@ export function ChangeDialog({
                         <Button
                             type="submit"
                             variant={destructive ? 'destructive' : 'default'}
-                            disabled={processing || !ready || !canSend(admin, reason, code, everyTime)}
+                            disabled={
+                                processing || !ready || !canSend(admin, reason, code, everyTime, reasonLength?.[0])
+                            }
                         >
                             {processing ? <Spinner /> : <ShieldCheck />}
                             {action}

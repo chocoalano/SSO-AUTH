@@ -3,7 +3,7 @@ use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
 use serde_json::{Value, json};
 
-use crate::http::handlers::superadmin::{event_rows, shell, tally};
+use crate::http::handlers::superadmin::{event_rows, shell, support_operation_approvals, support_operations, tally};
 use crate::models::{
     AppPrice, AuditEvent, Invoice, Membership, MembershipStatus, Subscription, Tenant, TenantApplication, TenantStatus,
     User,
@@ -152,6 +152,9 @@ pub async fn show(
         .get()
         .await?;
 
+    let (operations, operation_runs) = support_operations::props(&admin, &tenant).await?;
+    let operation_approvals = support_operation_approvals::props(&admin, &tenant).await?;
+
     Ok(inertia::render(
         "superadmin/Tenant",
         props! {
@@ -170,6 +173,10 @@ pub async fn show(
             applications => applications,
             invoices => invoices,
             history => event_rows(&history).await?,
+            support => admin.is_support(),
+            operations => operations,
+            operationRuns => operation_runs,
+            operationApprovals => operation_approvals,
         },
     ))
 }

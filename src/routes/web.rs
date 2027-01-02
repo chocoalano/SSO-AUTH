@@ -13,8 +13,10 @@ use crate::http::handlers::{
     tenant_provisionings, tenants, two_factor_challenges, two_factor_confirmations, two_factors, welcome,
 };
 use crate::http::middleware::{
-    confirm_superadmin_changes, ensure_admins_have_two_factor, ensure_superadmin, ensure_tenant_member,
+    confirm_superadmin_changes, ensure_admins_have_two_factor, ensure_superadmin, ensure_support_role,
+    ensure_tenant_member,
 };
+use crate::models::SupportRole;
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
@@ -141,6 +143,15 @@ pub fn routes(route: &mut Router) {
         // Not behind `confirm_superadmin_changes`, which would use up the code it asks for itself.
         .middleware(ensure_superadmin);
 
+    // Support access is the support team's, which being a superadmin does not make anyone part of.
+    route
+        .prefix("/superadmin")
+        .middleware(Authenticate)
+        .middleware(RequireVerifiedEmail)
+        .middleware(ensure_support_role(SupportRole::Operator))
+        .middleware(confirm_superadmin_changes)
+        .group(support);
+
     route.get("/.well-known/openid-configuration", openid_configurations::show);
     route.get("/.well-known/jwks.json", openid_keys::index);
     route.get("/oauth/authorize", oauth_authorizations::create);
@@ -186,6 +197,52 @@ fn panda_panel(route: &mut Router) {
     route.post("/licenses/{panda_license}/refund", license_refunds::store);
     route.put("/licenses/{panda_license}/refund", license_refunds::update);
     route.delete("/licenses/{panda_license}/refund", license_refunds::destroy);
+}
+
+/// The support console, for the support team and nobody else.
+fn support(route: &mut Router) {
+    use superadmin::*;
+
+    route.get("/support-sessions", support_sessions::index);
+    route.get("/support-sessions/{support_session}", support_sessions::show);
+    route.post("/tenants/{tenant:slug}/support-sessions", support_sessions::store);
+    route.post("/tenants/{tenant:slug}/support-operations", support_operations::store);
+    route.get("/support-operations/{support_operation}", support_operations::show);
+    route.delete("/support-sessions/{support_session}", support_sessions::destroy);
+    route.post(
+        "/support-sessions/{support_session}/statements",
+        support_statements::store,
+    );
+    route.get("/support-statements/{support_statement}", support_statements::show);
+    route.get("/support-changes", support_changes::index);
+    route.post("/support-sessions/{support_session}/changes", support_changes::store);
+    route.get("/support-changes/{support_change_request}", support_changes::show);
+    route.delete("/support-changes/{support_change_request}", support_changes::destroy);
+    route.post(
+        "/support-changes/{support_change_request}/decision",
+        support_change_decisions::store,
+    );
+    route.get("/support-operation-approvals", support_operation_approvals::index);
+    route.get(
+        "/support-operation-approvals/{support_operation_approval}",
+        support_operation_approvals::show,
+    );
+    route.post(
+        "/tenants/{tenant:slug}/support-operation-approvals",
+        support_operation_approvals::store,
+    );
+    route.delete(
+        "/support-operation-approvals/{support_operation_approval}",
+        support_operation_approvals::destroy,
+    );
+    route.post(
+        "/support-operation-approvals/{support_operation_approval}/decision",
+        support_operation_approval_decisions::store,
+    );
+    route.post(
+        "/support-operation-approvals/{support_operation_approval}/run",
+        support_operation_approval_runs::store,
+    );
 }
 
 /// The platform operator's pages.

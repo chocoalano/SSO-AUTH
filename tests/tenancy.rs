@@ -311,15 +311,41 @@ async fn a_backup_restores_into_a_separate_database(_app: Application) -> larave
 
 #[laravel::test]
 async fn the_account_database_is_backed_up_too(_app: Application) -> laravel::Result<()> {
+    // The backup is of the database `DATABASE_URL` names, the one the accounts are in, and not of
+    // the numbered copy a test works in. What it must do is bring that schema back whole, so the
+    // copy restored is compared with it, and not with tables some other database may not have.
+    let source = url::Url::parse(
+        &laravel::config()
+            .section::<app::config::tenancy::Tenancy>()
+            .database_url
+            .clone()
+            .or_abort(500)?,
+    )?
+    .path()
+    .trim_start_matches('/')
+    .to_owned();
     let backup = tenancy::backup::create_central().await?;
     let restored = tenancy::backup::restore(&backup).await?;
+    assert_ne!(restored, source, "the restore is into a database of its own");
 
     // The test's own rows live in an open transaction, so only the schema can be looked for.
-    let tables: Option<i64> = tenancy::admin(Some(&restored))?
-        .query("SELECT count(*) FROM information_schema.tables WHERE table_name IN ('users', 'audit_events')")
-        .scalar()
-        .await?;
-    assert_eq!(tables, Some(2));
+    let tables_of = async |database: &str| -> laravel::Result<Option<String>> {
+        tenancy::admin(Some(database))?
+            .query(
+                "SELECT string_agg(table_schema || '.' || table_name, ',' ORDER BY table_schema, table_name)
+                 FROM information_schema.tables
+                 WHERE table_schema NOT IN ('pg_catalog', 'information_schema')",
+            )
+            .scalar()
+            .await
+    };
+    let (original, brought_back) = (tables_of(&source).await?, tables_of(&restored).await?);
+
+    assert!(
+        original.as_deref().is_some_and(|tables| !tables.is_empty()),
+        "the source has tables"
+    );
+    assert_eq!(brought_back, original);
 
     Ok(())
 }

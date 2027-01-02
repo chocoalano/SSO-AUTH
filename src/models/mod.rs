@@ -11,6 +11,12 @@ mod panda_refund;
 mod passkey;
 mod signing_key;
 mod social_account;
+mod support_change_request;
+mod support_event;
+mod support_operation;
+mod support_operation_approval;
+mod support_session;
+mod support_statement;
 mod tenant;
 mod user;
 
@@ -29,8 +35,14 @@ pub use panda_refund::{BankAccount, PandaRefund, RefundStatus};
 pub use passkey::Passkey;
 pub use signing_key::SigningKey;
 pub use social_account::SocialAccount;
+pub use support_change_request::{ChangeKind, ChangeStatus, SupportChangeRequest};
+pub use support_event::{SupportEvent, SupportEventKind};
+pub use support_operation::{OperationRisk, OperationStatus, SupportOperation};
+pub use support_operation_approval::{ApprovalStatus, SupportOperationApproval};
+pub use support_session::{ClosedBy, SupportMode, SupportSession};
+pub use support_statement::{StatementStatus, SupportStatement};
 pub use tenant::{
     ApplicationStatus, Membership, MembershipStatus, Role, Tenant, TenantApplication, TenantDatabaseRole, TenantPolicy,
     TenantStatus,
 };
-pub use user::{User, UserFactory};
+pub use user::{SupportRole, User, UserFactory};

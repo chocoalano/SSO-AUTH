@@ -25,8 +25,10 @@ async fn migration_status_shows_what_ran_and_what_is_waiting(app: Application) -
     app.command("tenants:migration-status maju-jaya")
         .await
         .assert_successful()
-        .assert_output_contains("maju-jaya core: 1 diterapkan, 0 tertunda")
+        .assert_output_contains("maju-jaya core: 3 diterapkan, 0 tertunda")
         .assert_output_contains("maju-jaya hrms: 1 diterapkan, 0 tertunda")
+        .assert_output_contains("batch 1  2026_12_31_000000_create_support_events")
+        .assert_output_contains("batch 1  2026_12_31_100000_allow_change_events")
         .assert_output_contains("batch 1  2026_01_01_000000_create_people_table");
 
     let mut later = db::migrations!("tests/fixtures/apps/HRMS/database/tenant");
@@ -54,7 +56,7 @@ async fn migration_status_goes_through_every_tenant(app: Application) -> laravel
     app.command("tenants:migration-status")
         .await
         .assert_successful()
-        .assert_output_contains("maju-jaya core: 1 diterapkan, 0 tertunda")
+        .assert_output_contains("maju-jaya core: 3 diterapkan, 0 tertunda")
         .assert_output_contains("pt-antre: database belum disiapkan");
 
     Ok(())

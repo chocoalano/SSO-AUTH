@@ -4,8 +4,10 @@ use laravel::db::Json;
 use laravel::hash::PasswordHash;
 use laravel::mail::Address;
 use laravel::model::{Faker, IntoCreate, create, factory, model};
+use laravel::prelude::*;
 use laravel::str::Uuid;
 use laravel::time::Timestamp;
+use serde::{Deserialize, Serialize};
 
 #[model]
 #[derive(Authenticatable, MustVerifyEmail)]
@@ -25,6 +27,10 @@ pub struct User {
     /// Set only from the terminal; it opens the superadmin panel.
     #[serde(skip)]
     pub superadmin_at: Option<Timestamp>,
+    /// What the person may do in support access to tenants' databases. Set only from the terminal,
+    /// and unrelated to being a superadmin.
+    #[serde(skip)]
+    pub support_role: Option<SupportRole>,
     /// Present from the moment setup starts; it protects nothing until confirmed.
     #[serde(skip)]
     pub two_factor_secret: Option<Encrypted<String>>,
@@ -56,6 +62,42 @@ impl User {
 
     pub fn has_two_factor(&self) -> bool {
         self.two_factor_confirmed_at.is_some()
+    }
+
+    pub fn is_support(&self) -> bool {
+        self.support_role.is_some()
+    }
+}
+
+/// What a member of the support team may do. Each role includes those before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportRole {
+    /// Opens sessions and proposes changes.
+    Operator,
+    /// Approves what someone else proposed.
+    Approver,
+    /// Manages the roles and sees every record.
+    Admin,
+}
+
+impl SupportRole {
+    pub fn at_least(self, minimum: SupportRole) -> bool {
+        self >= minimum
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SupportRole::Operator => "operator",
+            SupportRole::Approver => "approver",
+            SupportRole::Admin => "admin",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [SupportRole::Operator, SupportRole::Approver, SupportRole::Admin]
+            .into_iter()
+            .find(|role| role.name() == name.to_lowercase())
     }
 }
 
@@ -93,6 +135,10 @@ impl UserFactory {
 
     pub fn superadmin(self) -> Self {
         self.state(|user, _| user.superadmin_at(laravel::now()))
+    }
+
+    pub fn support(self, role: SupportRole) -> Self {
+        self.state(move |user, _| user.support_role(role))
     }
 
     pub fn suspended(self) -> Self {

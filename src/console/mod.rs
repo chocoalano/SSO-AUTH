@@ -5,6 +5,7 @@ mod inspire;
 mod panda;
 mod platform;
 mod sso;
+mod support;
 mod tenants;
 mod users;
 
@@ -22,4 +23,7 @@ fn schedule(schedule: &mut Schedule) {
     // Eight in the morning in Jakarta.
     schedule.command("panda:remind").daily_at("01:00");
     schedule.command("platform:heartbeat").every_minute();
+    schedule.command("support:expire-sessions").every_minute();
+    // Half past eight in the morning in Jakarta.
+    schedule.command("support:digest").daily_at("01:30");
 }

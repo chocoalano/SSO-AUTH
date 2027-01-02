@@ -13,12 +13,33 @@ use crate::tenancy::migrator::TenantMigrations;
 /// The password every tenant's runtime roles share in tests.
 pub const SHARED_PASSWORD: &str = "test-shared-runtime-password-0001";
 
+/// The password of the support login of one mode in tests.
+pub fn support_password(mode: &str) -> String {
+    format!("test-support-{mode}-login-password-01")
+}
+
+/// The name of the login that signs in for support sessions of one mode.
+pub fn support_login(prefix: &str, mode: &str) -> String {
+    format!("{prefix}_support_{mode}_login")
+}
+
 /// The start of the names of one application's tenant databases and roles. It carries the process
-/// that made them, so that what a killed run left can be told from what a running one uses.
+/// that made them, so that what a killed run left can be told from what a running one uses. It is
+/// short enough for `<prefix>_t<tenant>_support_pii` to stay within the 63 characters of a name.
 pub fn tenant_prefix(run: u32) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
 
-    format!("esastest_{run:06x}{:03x}", NEXT.fetch_add(1, Ordering::Relaxed))
+    format!("esastest_{run:06x}{:02x}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The address the support login of one mode signs in with on the test server, whose own is the
+/// one `url` names.
+fn support_url(url: &str, prefix: &str, mode: &str) -> Option<String> {
+    let mut url = url::Url::parse(url).ok()?;
+    url.set_username(&support_login(prefix, mode)).ok()?;
+    url.set_password(Some(&support_password(mode))).ok()?;
+
+    Some(url.into())
 }
 
 /// Waits for the run, then drops its tenant databases and roles, those of runs that are gone, and,
@@ -129,6 +150,18 @@ pub fn configure() -> ApplicationBuilder {
         .with_env("TENANCY_PREFIX", prefix.clone())
         .with_env("TENANCY_BACKUP_PATH", backups.clone())
         .with_env("TENANCY_SHARED_PASSWORD", SHARED_PASSWORD)
+        .with_config({
+            let prefix = prefix.clone();
+            move |config, _| {
+                let settings = config.section_mut::<Tenancy>();
+                let server = settings.admin_url.clone().or_else(|| settings.database_url.clone());
+                let url = |mode| server.as_deref().and_then(|url| support_url(url, &prefix, mode));
+                settings.support_ro_url = url("ro");
+                settings.support_pii_url = url("pii");
+                // Writing opens in a later phase; the tests need the login to show it does nothing.
+                settings.support_rw_url = url("rw");
+            }
+        })
         .with_services(move |app| {
             let settings = app.config().section::<Tenancy>();
             let url = settings.admin_url.clone().or_else(|| settings.database_url.clone());

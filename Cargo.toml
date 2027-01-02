@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 spatie-laravel-permission = "0.1.4"
+# Reads the SQL support staff type, so that what is allowed is decided on its meaning, not its spelling.
+sqlparser = { version = "0.64", features = ["visitor"] }
 # The framework's migrator, to run the tenant migrations on a tenant's database.
 laravel_database = { package = "laravel-rust-database", version = "0.1" }
 thiserror = "2"

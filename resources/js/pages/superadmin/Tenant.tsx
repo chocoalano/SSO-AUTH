@@ -1,5 +1,6 @@
-import { Link } from '@inertiajs/react';
-import { Database, Grid2x2, PauseCircle, PlayCircle, RotateCw, Users } from 'lucide-react';
+import { Link, usePage } from '@inertiajs/react';
+import { useState } from 'react';
+import { Database, Grid2x2, LifeBuoy, PauseCircle, PlayCircle, RotateCw, Users } from 'lucide-react';
 
 import { Stat, Stats } from '@/components/console/stat';
 import { invoiceStatuses, rupiah } from '@/components/console/money';
@@ -9,9 +10,12 @@ import { Notice } from '@/components/notice';
 import { StatusBadge } from '@/components/status-badge';
 import type { Tone } from '@/components/status-badge';
 import { Change } from '@/components/superadmin/change';
+import { SupportOperations } from '@/components/superadmin/support-operations';
+import type { OperationApproval, OperationRun, OperationSpec } from '@/components/superadmin/support-operations';
 import { Blank, Fact, Facts, TenantStatusBadge, Timeline, when } from '@/components/superadmin/parts';
 import type { Admin, EventRow } from '@/components/superadmin/types';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -48,7 +52,16 @@ interface Props {
     }[];
     invoices: { number: string; status: InvoiceStatus; amount: number; createdAt: string; paidAt: string | null }[];
     history: EventRow[];
+    /** The person is on the support team, which the superadmin panel alone does not make them. */
+    support: boolean;
+    /** What the support team may order here, and the last runs in this tenant. Empty for anyone else. */
+    operations: OperationSpec[];
+    operationRuns: OperationRun[];
+    operationApprovals: OperationApproval[];
 }
+
+const usableForSupport = (tenant: { status: string; database: string | null }) =>
+    tenant.status === 'active' && tenant.database !== null;
 
 const memberTone: Record<string, [Tone, string]> = {
     active: ['success', 'Aktif'],
@@ -62,8 +75,21 @@ const appTone: Record<string, [Tone, string]> = {
     disabled: ['neutral', 'Nonaktif'],
 };
 
-export default function Tenant({ admin, tenant, members, applications, invoices, history }: Props) {
+export default function Tenant({
+    admin,
+    tenant,
+    members,
+    applications,
+    invoices,
+    history,
+    support,
+    operations,
+    operationRuns,
+    operationApprovals,
+}: Props) {
     const path = `/superadmin/tenants/${tenant.slug}`;
+    const asked = new URLSearchParams(usePage().url.split('?')[1] ?? '').get('tab');
+    const [tab, setTab] = useState(asked === 'support' && support ? 'support' : 'applications');
     const active = members.filter((member) => member.status === 'active').length;
 
     return (
@@ -165,12 +191,13 @@ export default function Tenant({ admin, tenant, members, applications, invoices,
                     />
                 </Stats>
 
-                <Tabs defaultValue="applications">
+                <Tabs value={tab} onValueChange={setTab}>
                     <TabsList>
                         <TabsTrigger value="applications">Aplikasi</TabsTrigger>
                         <TabsTrigger value="members">Anggota</TabsTrigger>
                         <TabsTrigger value="invoices">Tagihan</TabsTrigger>
                         <TabsTrigger value="history">Riwayat</TabsTrigger>
+                        <TabsTrigger value="support">Dukungan</TabsTrigger>
                     </TabsList>
 
                     <TabsContent value="applications" className="mt-4">
@@ -342,6 +369,44 @@ export default function Tenant({ admin, tenant, members, applications, invoices,
                                 <Timeline events={history} />
                             </CardContent>
                         </Card>
+                    </TabsContent>
+                    <TabsContent value="support" className="mt-4">
+                        <Card>
+                            <CardHeader>
+                                <CardTitle>Akses dukungan ke database</CardTitle>
+                                <CardDescription>
+                                    Membaca database tenant ini lewat sesi dengan tiket dan alasan. Tidak ada kredensial
+                                    yang dibagikan; setiap pernyataan tercatat di platform dan di database tenant.
+                                </CardDescription>
+                            </CardHeader>
+                            <CardContent>
+                                {support && tenant.database && tenant.status === 'active' ? (
+                                    <Button asChild size="sm">
+                                        <Link href={`/superadmin/support-sessions?tenant=${tenant.slug}`}>
+                                            <LifeBuoy />
+                                            Buka sesi dukungan
+                                        </Link>
+                                    </Button>
+                                ) : (
+                                    <p className="text-sm text-muted-foreground">
+                                        {support
+                                            ? 'Database tenant ini belum siap atau tenant tidak aktif.'
+                                            : 'Akses dukungan hanya untuk anggota tim dukungan. Perannya diberikan dari terminal dengan support:grant.'}
+                                    </p>
+                                )}
+                            </CardContent>
+                        </Card>
+                        {support && usableForSupport(tenant) && (
+                            <div className="mt-4">
+                                <SupportOperations
+                                    admin={admin}
+                                    tenant={tenant}
+                                    operations={operations}
+                                    runs={operationRuns}
+                                    approvals={operationApprovals}
+                                />
+                            </div>
+                        )}
                     </TabsContent>
                 </Tabs>
             </div>

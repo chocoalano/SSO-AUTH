@@ -8,6 +8,7 @@ import {
     History,
     KeyRound,
     LayoutDashboard,
+    LifeBuoy,
     LogOut,
     Network,
     PackageOpen,
@@ -86,6 +87,7 @@ const sections = [
         pages: [
             { path: '/billing', label: 'Tagihan', icon: CreditCard },
             { path: '/security', label: 'Keamanan', icon: ShieldCheck },
+            { path: '/support-sessions', label: 'Akses dukungan', icon: LifeBuoy },
             { path: '/audit', label: 'Jejak audit', icon: History },
         ],
     },

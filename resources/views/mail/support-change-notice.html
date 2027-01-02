@@ -1,0 +1,14 @@
+{% extends "mail.base" %}
+
+{% block content %}
+    <h1>{{ what }}</h1>
+    <p>Halo {{ name }},</p>
+    <p>Di <strong>{{ tenant }}</strong>, pada {{ when }}:</p>
+    <ul>
+        <li>Nomor tiket: {{ ticket }}</li>
+        <li>Petugas dukungan: {{ operator }}</li>
+        {% if table %}<li>Tabel: {{ table }}</li>{% endif %}
+        {% if rows %}<li>Jumlah baris: {{ rows }}</li>{% endif %}
+    </ul>
+    <p>Surel ini hanya memberi tahu. Isi data tidak pernah ada di dalamnya, dan setiap tindakan tercatat. Bila ini tidak Anda duga, hubungi administrator {{ app_name }}.</p>
+{% endblock %}

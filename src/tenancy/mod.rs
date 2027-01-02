@@ -8,6 +8,7 @@ pub mod backup;
 pub mod credentials;
 pub mod migrator;
 pub mod provisioner;
+pub mod support;
 
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
@@ -18,7 +19,7 @@ use url::Url;
 
 use crate::actions::oauth::fingerprint;
 use crate::config::tenancy::Tenancy;
-use crate::models::{Tenant, TenantDatabaseRole, TenantStatus};
+use crate::models::{SupportMode, Tenant, TenantDatabaseRole, TenantStatus};
 
 /// The part of a tenant's database holding what every application shares.
 pub const CORE: &str = "core";
@@ -41,6 +42,12 @@ pub enum TenancyError {
     IdentityMismatch(String),
     #[error("database `{0}` holds tables but doesn't say whose it is; check it, then run `tenants:adopt`")]
     Unmarked(String),
+    #[error("this process has no address for the support login of this mode")]
+    NoSupportLogin,
+    #[error(
+        "set TENANCY_SUPPORT_RO_URL, TENANCY_SUPPORT_PII_URL and TENANCY_SUPPORT_RW_URL to the login of their mode, with a password of 24 or more letters, digits, `-` or `_`"
+    )]
+    WrongSupportLogin,
 }
 
 fn settings() -> Tenancy {
@@ -70,6 +77,20 @@ fn new_database_name(tenant: &Tenant) -> Result<String, TenancyError> {
 
 fn role_name(tenant: &Tenant, capability: &str) -> Result<String, TenancyError> {
     identifier(format!("{}_t{}_{capability}", settings().prefix, hex(tenant)))
+}
+
+/// The modes of support access, which name the support roles and the logins of each.
+pub const SUPPORT_MODES: [&str; 3] = ["ro", "pii", "rw"];
+
+/// The login that opens tenants' databases to support staff for one mode. It belongs to the server,
+/// not to a tenant, and owns and may do nothing but act as the tenants' support role of its mode.
+pub fn support_login(mode: &str) -> Result<String, TenancyError> {
+    identifier(format!("{}_support_{mode}_login", settings().prefix))
+}
+
+/// The one login of the first design, for every mode, which provisioning takes apart.
+fn legacy_support_executor() -> Result<String, TenancyError> {
+    identifier(format!("{}_support_executor", settings().prefix))
 }
 
 fn database_of(tenant: &Tenant) -> Result<String, TenancyError> {
@@ -105,6 +126,33 @@ pub fn schema_owner(database: &str, owner: &str, schema: &str) -> laravel::Resul
     let config = ConnectionConfig::new(admin_url(Some(database))?.as_str())
         .max_connections(1)
         .initialize(AssertSqlSafe(session));
+
+    db::manager().connect(config)
+}
+
+/// A connection of its own as the support login of one mode, to the tenant's database. The login
+/// can do nothing there but act as the tenant's support role of that mode. A process that was not
+/// given the login's address has none, which is how the web process is kept from one.
+pub fn support_connection(tenant: &Tenant, mode: SupportMode) -> laravel::Result<AnyConnection> {
+    login_connection(tenant, mode.name())
+}
+
+/// The same for the write login, which carries out changes a second person has approved. It is not
+/// a mode of a session: nobody opens a session in it.
+pub fn support_write_connection(tenant: &Tenant) -> laravel::Result<AnyConnection> {
+    login_connection(tenant, "rw")
+}
+
+fn login_connection(tenant: &Tenant, mode: &str) -> laravel::Result<AnyConnection> {
+    let settings = settings();
+    let address = settings.login_url(mode).ok_or(TenancyError::NoSupportLogin)?;
+    // The address must be this mode's own login: another mode's would run the session as it.
+    credentials::support_password_in(address, &support_login(mode)?)?;
+    let mut url = Url::parse(address)?;
+    url.set_path(&database_of(tenant)?);
+    let config = ConnectionConfig::new(url.as_str())
+        .max_connections(1)
+        .acquire_timeout(5.seconds());
 
     db::manager().connect(config)
 }

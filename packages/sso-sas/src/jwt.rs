@@ -18,30 +18,101 @@ const REFETCHED: &str = "sso_sas:keys:refetched";
 /// The claims of a token the platform signed for this application's client `client_id`, or `None`
 /// when it did not: a forged or damaged token, one for another client, or one from long ago.
 pub async fn verify(token: &str, config: &SsoConfig, client_id: &str) -> laravel::Result<Option<Value>> {
-    let Some(parts) = Parts::of(token) else {
-        return reject("it is not a JWT");
-    };
-    let Some(header) = parts.header() else {
-        return reject("its header cannot be read");
-    };
-    // Never trust the token to name its own algorithm: `none` and shared-secret ones are the classic forgeries.
-    if header["alg"] != "RS256" {
-        return reject("it is not signed with RS256");
-    }
-    let Some(kid) = header["kid"].as_str() else {
-        return reject("it names no key");
-    };
-    let Some(key) = key(kid, config).await? else {
-        return reject("the platform does not publish its key");
-    };
-    if !parts.signed_by(&key) {
-        return reject("its signature does not match");
-    }
-    let Some(claims) = parts.claims() else {
-        return reject("its claims cannot be read");
+    let Some((_, claims)) = signed(token, config).await? else {
+        return Ok(None);
     };
 
     Ok(is_for_us(&claims, config, client_id).then_some(claims))
+}
+
+/// What a token must be to be accepted by [`verify_signed`].
+#[derive(Clone, Copy, Debug)]
+pub struct Expect {
+    /// The `typ` of the token's header, compared exactly.
+    pub typ: &'static str,
+    /// The longest a token may live, from `iat` to `exp`.
+    pub longest_life_seconds: i64,
+}
+
+/// How far ahead of our clock a token may say it was issued.
+const AHEAD: i64 = 30;
+
+/// The claims of a token of the type `expect.typ` that the platform signed for this application's
+/// company client, or `None`. Stricter than [`verify`], which it must never be replaced by for a
+/// token that orders a change: the type is checked, `exp` is required and allows no leeway, and
+/// the token may live only as long as `expect` says.
+pub async fn verify_signed(token: &str, config: &SsoConfig, expect: &Expect) -> laravel::Result<Option<Value>> {
+    let Some((header, claims)) = signed(token, config).await? else {
+        return Ok(None);
+    };
+    if header["typ"] != expect.typ {
+        return reject("it is not of the expected type");
+    }
+    if !is_strictly_ours(&claims, config, expect) {
+        return Ok(None);
+    }
+
+    Ok(Some(claims))
+}
+
+/// The header and claims of a token whose signature the platform's published key checks.
+async fn signed(token: &str, config: &SsoConfig) -> laravel::Result<Option<(Value, Value)>> {
+    let Some(parts) = Parts::of(token) else {
+        return reject_signed("it is not a JWT");
+    };
+    let Some(header) = parts.header() else {
+        return reject_signed("its header cannot be read");
+    };
+    // Never trust the token to name its own algorithm: `none` and shared-secret ones are the classic forgeries.
+    if header["alg"] != "RS256" {
+        return reject_signed("it is not signed with RS256");
+    }
+    let Some(kid) = header["kid"].as_str() else {
+        return reject_signed("it names no key");
+    };
+    let Some(key) = key(kid, config).await? else {
+        return reject_signed("the platform does not publish its key");
+    };
+    if !parts.signed_by(&key) {
+        return reject_signed("its signature does not match");
+    }
+    let Some(claims) = parts.claims() else {
+        return reject_signed("its claims cannot be read");
+    };
+
+    Ok(Some((header, claims)))
+}
+
+fn is_strictly_ours(claims: &Value, config: &SsoConfig, expect: &Expect) -> bool {
+    let now = laravel::now().timestamp().as_second();
+    let (issued, expires) = (claims["iat"].as_i64(), claims["exp"].as_i64());
+
+    let right_issuer = claims["iss"]
+        .as_str()
+        .is_some_and(|iss| iss.trim_end_matches('/') == config.base());
+    let right_audience = match &claims["aud"] {
+        Value::String(aud) => *aud == config.client_id,
+        Value::Array(auds) => auds.iter().any(|aud| *aud == config.client_id),
+        _ => false,
+    };
+    let not_from_the_future = issued.is_some_and(|iat| iat <= now + AHEAD);
+    let unexpired = expires.is_some_and(|exp| exp > now);
+    let short_lived =
+        matches!((issued, expires), (Some(iat), Some(exp)) if exp > iat && exp - iat <= expect.longest_life_seconds);
+
+    let ours = right_issuer && right_audience && not_from_the_future && unexpired && short_lived;
+    if !ours {
+        tracing::warn!(
+            issuer = right_issuer,
+            audience = right_audience,
+            not_from_the_future,
+            unexpired,
+            short_lived,
+            "refused a signed order from the SSO platform"
+        );
+    }
+
+    ours
 }
 
 fn is_for_us(claims: &Value, config: &SsoConfig, client_id: &str) -> bool {
@@ -74,6 +145,12 @@ fn is_for_us(claims: &Value, config: &SsoConfig, client_id: &str) -> bool {
 }
 
 fn reject(why: &str) -> laravel::Result<Option<Value>> {
+    tracing::warn!("refused a token from the SSO platform: {why}");
+
+    Ok(None)
+}
+
+fn reject_signed(why: &str) -> laravel::Result<Option<(Value, Value)>> {
     tracing::warn!("refused a token from the SSO platform: {why}");
 
     Ok(None)

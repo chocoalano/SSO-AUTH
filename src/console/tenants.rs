@@ -7,7 +7,7 @@ use laravel::prelude::*;
 use crate::actions::tenants;
 use crate::models::{AuditEvent, Tenant, TenantApplication, TenantDatabaseRole, TenantStatus};
 use crate::tenancy::migrator::{self, TenantMigrations};
-use crate::tenancy::{self, audit, backup, provisioner};
+use crate::tenancy::{self, audit, backup, provisioner, support};
 
 /// Prepare tenant databases, resuming whatever was left unfinished.
 #[command("tenants:provision")]
@@ -232,12 +232,54 @@ async fn adopt(slug: String, console: &mut Console) -> laravel::Result<()> {
     Ok(())
 }
 
+/// Prepare support access to tenant databases: the roles, who may use them, and the log in the
+/// tenant's own database. A tenant that predates it is migrated first. Repeating it changes nothing.
+#[command("tenants:support-provision")]
+async fn support_provision(
+    /// One tenant's slug, or every tenant.
+    slug: Option<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut failed = false;
+
+    for tenant in matching(slug).await? {
+        if tenant.database_name.is_none() {
+            console.line(format!("{}: database belum disiapkan", tenant.slug));
+            continue;
+        }
+        if tenant.status == TenantStatus::Suspended {
+            console.line(format!("{}: ditangguhkan, akses dukungan tetap tertutup", tenant.slug));
+            continue;
+        }
+
+        provisioner::reconcile(tenant.id).await?;
+        let tenant = Tenant::find_or_fail(tenant.id).await?;
+        if tenant.provisioning_error.is_none() && support::is_ready(&tenant).await? {
+            console.line(format!("{}: akses dukungan siap", tenant.slug));
+        } else {
+            failed = true;
+            console.error(format!(
+                "{}: {}",
+                tenant.slug,
+                tenant
+                    .provisioning_error
+                    .unwrap_or_else(|| "akses dukungan belum siap".to_owned())
+            ));
+        }
+    }
+
+    Ok(u8::from(failed))
+}
+
 /// Check on the server that no runtime role reaches beyond its own tenant and application.
 #[command("tenants:audit-privileges")]
 async fn audit_privileges(console: &mut Console) -> laravel::Result<u8> {
     let report = audit::privileges().await?;
     for warning in &report.warnings {
         console.info(format!("Perhatian: {warning}"));
+    }
+    for exception in &report.exceptions {
+        console.info(format!("Pengecualian: {exception}"));
     }
     for violation in &report.violations {
         console.error(violation.clone());

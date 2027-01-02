@@ -1,3 +1,7 @@
+mod support_change_notice;
+
+pub use support_change_notice::{SupportAlert, SupportChangeNotice};
+
 use laravel::mail::Mailable;
 
 #[derive(Mailable)]

@@ -28,6 +28,7 @@ use laravel::foundation::ServiceProvider;
 
 pub use account::{Account, Audience, Identity, Tenant};
 pub use config::SsoConfig;
+pub use jwt::{Expect, verify_signed};
 pub use sign_in::{
     callback, candidate_callback, candidate_home, candidate_logout, candidate_redirect, home, logout, redirect,
 };

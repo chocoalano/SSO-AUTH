@@ -11,7 +11,7 @@ use laravel::prelude::*;
 use crate::models::{ApplicationStatus, BusinessApp, Tenant, TenantApplication, TenantDatabaseRole, TenantStatus};
 use crate::support::catalog::Catalog;
 use crate::tenancy::migrator::TenantMigrations;
-use crate::tenancy::{self, CORE, OWNER, TenancyError, audit, credentials, migrator};
+use crate::tenancy::{self, CORE, OWNER, TenancyError, audit, credentials, migrator, support};
 
 pub async fn reconcile(tenant_id: u64) -> laravel::Result<()> {
     let tenant = Tenant::find_or_fail(tenant_id).await?;
@@ -23,6 +23,7 @@ pub async fn reconcile(tenant_id: u64) -> laravel::Result<()> {
 
             if tenant.status != TenantStatus::Suspended && provision_tenant(&mut tenant).await? {
                 provision_applications(&tenant).await?;
+                provision_support(&mut tenant).await?;
             }
 
             apply_logins(&tenant).await
@@ -80,6 +81,20 @@ async fn provision_tenant(tenant: &mut Tenant) -> laravel::Result<bool> {
             Ok(false)
         }
     }
+}
+
+/// Support access follows the applications' columns, so it is prepared after them. A failure here
+/// takes nothing offline: it is reported, and shows as the tenant's error until the next run.
+async fn provision_support(tenant: &mut Tenant) -> laravel::Result<()> {
+    if let Err(error) = support::provision(tenant).await {
+        laravel::report(error);
+        update!(tenant {
+            provisioning_error: Some("Gagal menyiapkan akses dukungan. Rinciannya ada di log server.".to_owned()),
+        })
+        .await?;
+    }
+
+    Ok(())
 }
 
 async fn step(tenant: &mut Tenant, name: &str) -> laravel::Result<()> {
@@ -207,6 +222,12 @@ async fn grant_role(
         ),
         format!(
             r#"ALTER DEFAULT PRIVILEGES FOR ROLE "{owner}" IN SCHEMA "{schema}" GRANT USAGE, SELECT ON SEQUENCES TO "{username}""#
+        ),
+        // The record of what support staff did is written by the support executor alone, and the
+        // grants above reach every table of the core schema.
+        format!(
+            r#"DO $$ BEGIN IF to_regclass('core.support_events') IS NOT NULL THEN
+                REVOKE ALL ON core.support_events, core.support_events_id_seq FROM "{username}"; END IF; END $$"#
         ),
     ] {
         execute(inside, statement).await?;
@@ -579,6 +600,10 @@ async fn apply_logins(tenant: &Tenant) -> laravel::Result<()> {
                 .statement()
                 .await?;
         }
+    }
+
+    if tenant.status == TenantStatus::Suspended {
+        support::close(tenant).await?;
     }
 
     Ok(())

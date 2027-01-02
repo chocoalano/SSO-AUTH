@@ -11,8 +11,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac, pbkdf2};
+use url::Url;
 
-use crate::tenancy::{TenancyError, settings};
+use crate::tenancy::{self, TenancyError, settings};
 
 const ITERATIONS: NonZeroU32 = NonZeroU32::new(4096).unwrap();
 
@@ -20,12 +21,8 @@ const ITERATIONS: NonZeroU32 = NonZeroU32::new(4096).unwrap();
 /// same in a connection URL as in PostgreSQL.
 pub fn runtime_password() -> Result<String, TenancyError> {
     let password = settings().shared_password;
-    let usable = password.len() >= 24
-        && password
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
 
-    if usable {
+    if is_usable(&password) {
         Ok(password)
     } else {
         Err(TenancyError::WeakSharedPassword)
@@ -58,4 +55,35 @@ pub fn scram_verifier(password: &str) -> laravel::Result<String> {
         STANDARD.encode(stored.as_ref()),
         STANDARD.encode(server.as_ref())
     ))
+}
+
+/// The password the support login of one mode signs in with, from its URL. A process that has no
+/// such setting can't open the login, and doesn't close one that is open.
+pub fn support_password(mode: &str) -> Result<Option<String>, TenancyError> {
+    let settings = settings();
+    let Some(url) = settings.login_url(mode) else {
+        return Ok(None);
+    };
+
+    support_password_in(url, &tenancy::support_login(mode)?).map(Some)
+}
+
+/// The password in a support login URL, if the URL is the login's and the password is one a URL
+/// and PostgreSQL read the same.
+pub fn support_password_in(url: &str, login: &str) -> Result<String, TenancyError> {
+    let url = Url::parse(url).map_err(|_| TenancyError::WrongSupportLogin)?;
+    let password = url.password().unwrap_or_default();
+
+    if url.username() == login && is_usable(password) {
+        Ok(password.to_owned())
+    } else {
+        Err(TenancyError::WrongSupportLogin)
+    }
+}
+
+fn is_usable(password: &str) -> bool {
+    password.len() >= 24
+        && password
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
